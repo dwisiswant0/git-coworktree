@@ -79,6 +79,10 @@ func fileOIDs(t *testing.T, repo git, root string, rels []string) [][]byte {
 	return oids
 }
 
+// putPerm is the mode of the files that putFile writes, which no umask changes,
+// and so the mode that their verify targets ask for.
+const putPerm os.FileMode = 0o600
+
 // putFile writes content to rel below dir, and the directories above it.
 func putFile(t *testing.T, dir, rel, content string) {
 	t.Helper()
@@ -90,7 +94,7 @@ func putFile(t *testing.T, dir, rel, content string) {
 		t.Fatal(err)
 	}
 
-	err = os.WriteFile(path, []byte(content), 0o600)
+	err = os.WriteFile(path, []byte(content), putPerm)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -130,7 +134,13 @@ func verifyFixture(t *testing.T) string {
 	putFile(t, root, "changed.txt", "HELLO\n")
 	putFile(t, root, "shorter.txt", "hello")
 	putFile(t, root, "longer.txt", hello+"more\n")
+	putFile(t, root, "mode.txt", hello)
 	putFile(t, outside, "inside.txt", hello)
+
+	err := os.Chmod(filepath.Join(root, "mode.txt"), 0o400)
+	if err != nil {
+		t.Fatal(err)
+	}
 
 	for name, target := range map[string]string{fileLink: fileOK, "dirlink": outside, "sub/deep/up": "../../ok.txt"} {
 		err := os.Symlink(target, filepath.Join(root, name))
@@ -139,7 +149,7 @@ func verifyFixture(t *testing.T) string {
 		}
 	}
 
-	err := os.Mkdir(filepath.Join(root, "adir"), 0o750)
+	err = os.Mkdir(filepath.Join(root, "adir"), 0o750)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -167,6 +177,7 @@ func TestVerifyClones(t *testing.T) {
 		{"changed.txt", hello, false},
 		{"shorter.txt", hello, false},
 		{"longer.txt", hello, false},
+		{"mode.txt", hello, false},
 		{fileLink, hello, false},
 		{"sub/deep/up", hello, false},
 		{"dirlink/inside.txt", hello, false},
@@ -178,7 +189,7 @@ func TestVerifyClones(t *testing.T) {
 
 	targets := make([]verifyTarget, len(cases))
 	for idx, tcase := range cases {
-		targets[idx] = verifyTarget{path: tcase.name, oid: blobOID(t, repo, tcase.blob)}
+		targets[idx] = verifyTarget{path: tcase.name, oid: blobOID(t, repo, tcase.blob), perm: putPerm}
 	}
 
 	got := verifyClones(t.Context(), openRoot(t, root), sha1Format(), targets, 3)
@@ -216,14 +227,15 @@ func TestVerifyClonesSHA256(t *testing.T) {
 	}
 
 	got := verifyClones(t.Context(), openRoot(t, root), sha256Format(),
-		[]verifyTarget{{path: fileOK, oid: oid}, {path: "bad.txt", oid: oid}}, 2)
+		[]verifyTarget{{path: fileOK, oid: oid, perm: putPerm}, {path: "bad.txt", oid: oid, perm: putPerm}}, 2)
 
 	if !got[0].ok || got[1].ok {
 		t.Errorf("verified = %v and %v, want true and false", got[0].ok, got[1].ok)
 	}
 
 	// The same file doesn't verify against a SHA-1 ID, whatever its length.
-	got = verifyClones(t.Context(), openRoot(t, root), sha1Format(), []verifyTarget{{path: fileOK, oid: oid}}, 1)
+	got = verifyClones(t.Context(), openRoot(t, root), sha1Format(),
+		[]verifyTarget{{path: fileOK, oid: oid, perm: putPerm}}, 1)
 	if got[0].ok {
 		t.Error("a SHA-256 object ID verified with SHA-1")
 	}
@@ -276,7 +288,7 @@ func TestVerifyClonesWithManyWorkers(t *testing.T) {
 
 	targets := make([]verifyTarget, len(rels))
 	for idx, oid := range fileOIDs(t, repo, root, rels) {
-		targets[idx] = verifyTarget{path: rels[idx], oid: oid}
+		targets[idx] = verifyTarget{path: rels[idx], oid: oid, perm: putPerm}
 	}
 
 	for _, workers := range []int{1, 8} {
@@ -301,7 +313,8 @@ func TestVerifyClonesCanceled(t *testing.T) {
 	ctx, cancel := context.WithCancel(t.Context())
 	cancel()
 
-	got := verifyClones(ctx, openRoot(t, root), sha1Format(), []verifyTarget{{path: "a", oid: blobOID(t, repo, "a\n")}}, 2)
+	got := verifyClones(ctx, openRoot(t, root), sha1Format(),
+		[]verifyTarget{{path: "a", oid: blobOID(t, repo, "a\n"), perm: putPerm}}, 2)
 	if got[0].ok {
 		t.Error("a file verified after the context was canceled")
 	}
@@ -372,7 +385,7 @@ func TestVerifyStreamsFiles(t *testing.T) {
 	}
 
 	dirs := openRoot(t, root)
-	targets := []verifyTarget{{path: "big", oid: oid}}
+	targets := []verifyTarget{{path: "big", oid: oid, perm: putPerm}}
 
 	var before, after runtime.MemStats
 

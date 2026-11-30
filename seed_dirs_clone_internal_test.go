@@ -51,11 +51,12 @@ func dirsFiles() []string {
 }
 
 // dirsFixture is dirsSetup with an untracked file in "mixed", which makes
-// "mixed" impure and leaves "mixed/clean" a top.
-func dirsFixture(t *testing.T) *seedFixture {
+// "mixed" impure and leaves "mixed/clean" a top. config holds pairs of
+// repository settings.
+func dirsFixture(t *testing.T, config ...string) *seedFixture {
 	t.Helper()
 
-	fix := newSeedFixture(t, dirsSetup)
+	fix := newSeedFixture(t, dirsSetup, config...)
 	fix.put("mixed/untracked.log", "untracked\n", 0o644)
 
 	return fix
@@ -158,28 +159,42 @@ func TestSeedRemovesWhatTheSourceGainedBeforeTheClone(t *testing.T) {
 	}
 }
 
+// patchOff is the value of patchConfigKey that leaves the recording of the
+// clones to git's refresh.
+const patchOff = "false"
+
 // changeCase edits the source just before the top "pure" is cloned.
 type changeCase struct {
 	name string
 	edit func(fix *seedFixture)
-	// gone are the files that must not be in the new worktree afterwards.
-	gone []string
-	// inTops is how many files stay in the directory clone.
+	// unrecorded are the files whose clones carry the change. Their index
+	// entries must keep no stat, so that git's reset writes them.
+	unrecorded []string
+	// inTops is how many files came with a directory clone.
 	inTops int
 }
 
 func changeCases() []changeCase {
 	return []changeCase{
-		{name: "a file's mode", gone: []string{"pure/a.txt"}, inTops: 4, edit: func(fix *seedFixture) {
+		{name: "a file's mode", unrecorded: []string{"pure/a.txt"}, inTops: 5, edit: func(fix *seedFixture) {
 			chmod(fix.t, filepath.Join(fix.repo, "pure/a.txt"), 0o600)
 		}},
-		{name: "a file's size", gone: []string{"pure/sub/b.txt"}, inTops: 4, edit: func(fix *seedFixture) {
+		{name: "a file's size", unrecorded: []string{"pure/sub/b.txt"}, inTops: 5, edit: func(fix *seedFixture) {
 			writeFile(fix.t, filepath.Join(fix.repo, "pure/sub/b.txt"), "longer than the blob\n")
 		}},
-		{name: "a directory's mode", gone: nil, inTops: 2, edit: func(fix *seedFixture) {
+		{name: "a file's extended attributes", unrecorded: []string{"pure/a.txt"}, inTops: 5, edit: func(fix *seedFixture) {
+			setxattr(fix.t, filepath.Join(fix.repo, "pure/a.txt"), "com.example.extra")
+		}},
+		{name: "a file that the source lost", unrecorded: []string{"pure/a.txt"}, inTops: 5, edit: func(fix *seedFixture) {
+			err := os.Remove(filepath.Join(fix.repo, "pure/a.txt"))
+			if err != nil {
+				fix.t.Fatal(err)
+			}
+		}},
+		{name: "a directory's mode", unrecorded: nil, inTops: 2, edit: func(fix *seedFixture) {
 			chmod(fix.t, filepath.Join(fix.repo, "pure/sub"), 0o700)
 		}},
-		{name: "a directory's flags", gone: nil, inTops: 2, edit: func(fix *seedFixture) {
+		{name: "a directory's flags", unrecorded: nil, inTops: 2, edit: func(fix *seedFixture) {
 			setFlag(fix.t, filepath.Join(fix.repo, "pure/sub/deep"))
 		}},
 	}
@@ -281,49 +296,86 @@ func TestSeedSurvivesADirectorySwappedForASymlink(t *testing.T) {
 	}
 }
 
-// TestSeedChecksWhatTheSourceChangedBeforeTheClone covers metadata, which the
-// directory times can't show: the clone copies it, so the checks on the clone
-// must catch it. A file whose source changed is left to git. A directory whose
-// source changed makes the whole top go to the per-file pass.
+// TestSeedChecksWhatTheSourceChangedBeforeTheClone covers changes that the
+// directory times can't show: the clone copies them, so the checks on the clone
+// must catch them, whether the patch of the index or git's refresh records the
+// clones. A file whose clone differs is left to git. A directory whose source
+// changed makes the whole top go to the per-file pass.
 func TestSeedChecksWhatTheSourceChangedBeforeTheClone(t *testing.T) {
 	t.Parallel()
 
 	for _, tcase := range changeCases() {
-		t.Run(tcase.name, func(t *testing.T) {
-			t.Parallel()
+		for _, record := range []struct {
+			name   string
+			config []string
+		}{{"patched", nil}, {"refreshed", []string{patchConfigKey, patchOff}}} {
+			t.Run(tcase.name+", "+record.name, func(t *testing.T) {
+				t.Parallel()
 
-			fix := dirsFixture(t)
-			seed := fix.dirsSeeder(injectIntoTop(fix, tcase.edit))
+				fix := dirsFixture(t, record.config...)
+				seed := fix.dirsSeeder(injectIntoTop(fix, tcase.edit))
 
-			cloned, err := seed.seed(t.Context(), fix.oid)
-			if err != nil {
-				t.Fatal(err)
-			}
-
-			for _, rel := range tcase.gone {
-				if slices.Contains(cloned, rel) {
-					t.Errorf("%s is reported as cloned", rel)
+				cloned, err := seed.seed(t.Context(), fix.oid)
+				if err != nil {
+					t.Fatal(err)
 				}
 
-				_, err = os.Lstat(filepath.Join(fix.wt, rel))
-				if !errors.Is(err, os.ErrNotExist) {
-					t.Errorf("%s stays in the new worktree (%v)", rel, err)
+				if !slices.Equal(cloned, dirsFiles()) {
+					t.Errorf("cloned = %q, want %q", cloned, dirsFiles())
 				}
-			}
 
-			if seed.inTops != tcase.inTops {
-				t.Errorf("%d files came with a directory clone, want %d", seed.inTops, tcase.inTops)
-			}
+				if seed.inTops != tcase.inTops {
+					t.Errorf("%d files came with a directory clone, want %d", seed.inTops, tcase.inTops)
+				}
 
-			if want := len(dirsFiles()) - len(tcase.gone); len(cloned) != want {
-				t.Errorf("cloned %d files, want %d", len(cloned), want)
-			}
+				uncloned := fix.uncloned()
+				for _, rel := range dirsFiles() {
+					if want := slices.Contains(tcase.unrecorded, rel); slices.Contains(uncloned, rel) != want {
+						t.Errorf("%s is left to git = %v, want %v", rel, !want, want)
+					}
+				}
 
-			info, statErr := os.Stat(filepath.Join(fix.wt, "pure/sub"))
-			if statErr != nil || info.Mode().Perm() != permDir&^fix.umask {
-				t.Errorf("pure/sub is %v (%v), want git's mode", info.Mode().Perm(), statErr)
-			}
-		})
+				info, statErr := os.Stat(filepath.Join(fix.wt, "pure/sub"))
+				if statErr != nil || info.Mode().Perm() != permDir&^fix.umask {
+					t.Errorf("pure/sub is %v (%v), want git's mode", info.Mode().Perm(), statErr)
+				}
+			})
+		}
+	}
+}
+
+// TestSeedChecksTheLeftoversOfAnUntrustedTop covers a directory clone that fails
+// its check and can't be removed: what stays of it isn't among the clones, and
+// git's refresh must not record any of it. The source makes "pure/sub/deep"
+// read-only after the scan, so its clone fails the directory check and nothing
+// in it can be removed, and "c.txt" in it has an extended attribute, which only
+// a check on the clone sees.
+func TestSeedChecksTheLeftoversOfAnUntrustedTop(t *testing.T) {
+	t.Parallel()
+
+	const deep = "pure/sub/deep"
+
+	fix := dirsFixture(t, patchConfigKey, patchOff)
+	setxattr(t, filepath.Join(fix.repo, deep, "c.txt"), "com.example.extra")
+
+	// The temporary directories can't be removed while these are read-only.
+	t.Cleanup(func() {
+		for _, root := range []string{fix.repo, fix.wt} {
+			_ = os.Chmod(filepath.Join(root, deep), permDir&^fix.umask)
+		}
+	})
+
+	seed := fix.dirsSeeder(injectIntoTop(fix, func(fix *seedFixture) {
+		chmod(fix.t, filepath.Join(fix.repo, deep), 0o555)
+	}))
+
+	_, err := seed.seed(t.Context(), fix.oid)
+	if err == nil {
+		t.Error("seed succeeded, want the error about the clone it couldn't remove")
+	}
+
+	if !slices.Contains(fix.uncloned(), deep+"/c.txt") {
+		t.Errorf("%s/c.txt, whose clone carries an extended attribute, is recorded", deep)
 	}
 }
 

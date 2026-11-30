@@ -188,7 +188,12 @@ func seedScenarios() []scenario {
 		addScenario("source metadata at another commit", setupMetadata, "-d", "../w", "other"),
 		addScenario("directories that a whole clone would spoil", setupDirs, "../w").
 			sharing(bigFile, "pure/a.txt", "pure/sub/deep/c.txt", "untracked/t.txt", "linked/l.txt",
-				"mixed/clean/y.txt", "a.txt"),
+				"mixed/clean/y.txt", "attrfile/plain.txt", "a.txt"),
+		// Git's refresh records a clone without looking at its extended attributes.
+		addScenario("directories that a whole clone would spoil, recorded by git's refresh", setupDirs, "../w").
+			withPre("-c", "coworktree.patchIndex=false").
+			sharing(bigFile, "pure/a.txt", "untracked/t.txt", "linked/l.txt", "mixed/clean/y.txt", "attrfile/plain.txt",
+				"a.txt"),
 		addScenario("directories at another commit", setupDirs, "-d", "../w", "other"),
 		addScenario("assume-unchanged and skip-worktree entries", setupHidden, "../w").
 			sharing(bigFile, "bin/run.sh").notSharing("a.txt"),

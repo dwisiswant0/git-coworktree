@@ -11,6 +11,7 @@ import (
 	"hash"
 	"io"
 	"maps"
+	"os"
 	"path"
 	"runtime"
 	"slices"
@@ -94,10 +95,12 @@ func digest(hasher hash.Hash, dst []byte) ([]byte, bool) {
 	return hasher.Sum(dst), true
 }
 
-// verifyTarget is a file to verify and the object ID of the blob that it must be.
+// verifyTarget is a file to verify, the object ID of the blob that it must be,
+// and the permission bits that git's checkout would give it.
 type verifyTarget struct {
 	path string // slash-separated, below the root that the opener opens
 	oid  []byte
+	perm os.FileMode
 }
 
 // verified is the outcome for one target.
@@ -121,9 +124,10 @@ type verifyJob struct {
 
 // verifyClones hashes every target with workers goroutines and returns, for
 // each, whether the file is a regular file below the opener's root, with no
-// symlink on the way, whose bytes hash to the target's object ID, and whose stat
-// didn't change while it was read. The result is parallel to targets. A file
-// that fails any of that is not ok, and its stat must not reach the index.
+// symlink on the way, whose mode, flags and extended attributes are checkout's,
+// whose bytes hash to the target's object ID, and whose stat didn't change while
+// it was read. The result is parallel to targets. A file that fails any of that
+// is not ok, and its stat must not reach the index.
 //
 // A canceled ctx ends the work: the files that no worker reached, and the one it
 // interrupted, are not ok.
@@ -219,23 +223,28 @@ func (v *verifier) verifyDir(
 			return
 		}
 
-		results[i].stat, results[i].ok = v.verifyFile(ctx, int(dir.Fd()), path.Base(targets[i].path), targets[i].oid)
+		results[i].stat, results[i].ok = v.verifyFile(ctx, int(dir.Fd()), targets[i])
 	}
 }
 
-// verifyFile verifies the file name in the directory dirFD. It opens the file
-// without following a symlink, takes its size from the open file, hashes the
-// blob header and exactly that many bytes, and asks for the stat again: the
+// verifyFile verifies the file of target in the directory dirFD. It opens the
+// file without following a symlink, takes its size from the open file, hashes
+// the blob header and exactly that many bytes, and asks for the stat again: the
 // file counts only if the hash is the object ID and nothing about the file
 // changed meanwhile. The second stat is the one the index gets, so what git
 // later compares is what this program last saw.
-func (v *verifier) verifyFile(ctx context.Context, dirFD int, name string, want []byte) (statData, bool) {
+//
+// The file must also have the mode, flags and extended attributes that git's
+// checkout gives it. A clone copies them from its source, and neither git's
+// refresh nor "reset --hard" looks at more of them than the exec bit. The size
+// needs no check: the blob header holds it.
+func (v *verifier) verifyFile(ctx context.Context, dirFD int, target verifyTarget) (statData, bool) {
 	// O_NONBLOCK keeps open(2) from waiting on a FIFO that replaced the file.
 	const flags = unix.O_RDONLY | unix.O_NOFOLLOW | unix.O_CLOEXEC | unix.O_NONBLOCK
 
 	var none statData
 
-	fileFD, err := unix.Openat(dirFD, name, flags, 0)
+	fileFD, err := unix.Openat(dirFD, path.Base(target.path), flags, 0)
 	if err != nil {
 		return none, false
 	}
@@ -245,11 +254,11 @@ func (v *verifier) verifyFile(ctx context.Context, dirFD int, name string, want 
 	var first, second unix.Stat_t
 
 	err = unix.Fstat(fileFD, &first)
-	if err != nil || modeBits(first.Mode)&unix.S_IFMT != unix.S_IFREG {
+	if err != nil || !hasCheckoutMode(&first, target.perm) || !xattrsCloneSafe(fileFD) {
 		return none, false
 	}
 
-	if !v.hashesTo(ctx, fileFD, first.Size, want) {
+	if !v.hashesTo(ctx, fileFD, first.Size, target.oid) {
 		return none, false
 	}
 

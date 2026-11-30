@@ -115,8 +115,8 @@ type dirScan struct {
 	real bool
 	// pure is true if the directory itself qualifies, whatever its
 	// subdirectories are: it has entries, and each is an eligible file that
-	// passes the checks or a candidate directory. Both its own metadata and its
-	// files' must be what git would create.
+	// passes the checks or a candidate directory. Its own metadata, and its
+	// files' size, mode and flags, must be what git would create.
 	pure bool
 	// subdirs are the candidate subdirectories among a pure directory's entries.
 	subdirs []string
@@ -245,7 +245,15 @@ func scanDir(ctx context.Context, src *base, plan dirPlan, umask os.FileMode, di
 // candidate subdirectories. The first entry that disqualifies the directory ends
 // the check: the rest isn't read or examined, and the per-file pass checks those
 // files again.
+//
+// A file is checked by its stat alone: type, size, mode and BSD flags. Its
+// extended attributes are checked on the clone, when the clone is recorded
+// (verifyFile, or checkClones before git's refresh), because reading them here
+// would cost an open and a close per file. Flags can't wait: a clone copies
+// them, and "reset --hard" can't replace a clone that has UF_IMMUTABLE.
 func entriesPure(handle *os.File, entries []os.DirEntry, dir string, plan dirPlan, umask os.FileMode) ([]string, bool) {
+	handleFD := int(handle.Fd())
+
 	var subdirs []string
 
 	for _, entry := range entries {
@@ -262,22 +270,26 @@ func entriesPure(handle *os.File, entries []os.DirEntry, dir string, plan dirPla
 			subdirs = append(subdirs, full)
 		case entry.Type().IsRegular():
 			file, ok := plan.byPath[full]
-			if !ok {
+			if !ok || !statMatches(handleFD, entry.Name(), file.size, file.perm()&^umask) {
 				return nil, false
 			}
-
-			source := openCloneSource(handle, entry.Name(), file.size, file.perm()&^umask)
-			if source == nil {
-				return nil, false
-			}
-
-			_ = source.Close()
 		default:
 			return nil, false
 		}
 	}
 
 	return subdirs, true
+}
+
+// statMatches reports whether the entry name of the directory dirFD, without
+// following a symlink, is a regular file of size bytes whose mode and flags are
+// what git's checkout gives it.
+func statMatches(dirFD int, name string, size int64, want os.FileMode) bool {
+	var stat unix.Stat_t
+
+	err := unix.Fstatat(dirFD, name, &stat, unix.AT_SYMLINK_NOFOLLOW)
+
+	return err == nil && matchesCheckout(&stat, size, want)
 }
 
 // isCandidate reports whether dir is a candidate directory.
@@ -352,8 +364,9 @@ type cleaner struct {
 }
 
 // cleanTop checks the clone of top and of every directory below it, and returns
-// the eligible files that stay in it, and how many directories it had to list.
-// An error that wraps errUntrusted means the caller must remove the whole clone.
+// the eligible files of those directories, and how many directories it had to
+// list. An error that wraps errUntrusted means the caller must remove the whole
+// clone.
 //
 // A source directory whose stamp is the same as at the scan has had nothing
 // added, removed or renamed, so its clone holds what the scan allowed, and
@@ -362,9 +375,11 @@ type cleaner struct {
 // removed: a file or directory that appeared in the source after the scan, and
 // the symlinks that clonefile copies as symlinks.
 //
-// Every directory and every file that stays is checked the same way as a file
-// of the per-file pass: the source can change between the scan and the clone,
-// and a clone copies mode and flags.
+// Every directory is checked again on the clone: the source can change between
+// the scan and the clone, and a clone copies a directory's mode and flags. The
+// files aren't checked here. Each is checked on the clone when it is recorded,
+// by verifyFile or by checkClones, which also covers a file that the source lost
+// after the scan or replaced with another.
 func (cl cleaner) cleanTop(ctx context.Context, top string) ([]string, int, error) {
 	var (
 		kept   []string
@@ -398,8 +413,8 @@ func (cl cleaner) cleanTop(ctx context.Context, top string) ([]string, int, erro
 	return kept, listed, nil
 }
 
-// cleanDir checks the clone of one directory, and returns the files that stay in
-// it and whether it listed the directory.
+// cleanDir checks the clone of one directory, and returns its eligible files and
+// whether it listed the directory.
 func (cl cleaner) cleanDir(dir string) ([]string, bool, error) {
 	handle, err := cl.openClone(dir)
 	if errors.Is(err, os.ErrNotExist) {
@@ -434,9 +449,12 @@ func (cl cleaner) cleanDir(dir string) ([]string, bool, error) {
 		}
 	}
 
-	kept, err := cl.keepFiles(handle, dir)
+	files := make([]string, 0, len(cl.plan.byDir[dir]))
+	for _, file := range cl.plan.byDir[dir] {
+		files = append(files, file.path)
+	}
 
-	return kept, changed, err
+	return files, changed, nil
 }
 
 // openClone opens the clone of the source directory dir, which must be a real
@@ -446,25 +464,6 @@ func (cl cleaner) cleanDir(dir string) ([]string, bool, error) {
 // there. openDir refuses a symlink in any component.
 func (cl cleaner) openClone(dir string) (*os.File, error) {
 	return cl.dst.openDir(dir)
-}
-
-// keepFiles checks the clone of each eligible file of dir, and returns those
-// that stay.
-func (cl cleaner) keepFiles(handle *os.File, dir string) ([]string, error) {
-	var kept []string
-
-	for _, file := range cl.plan.byDir[dir] {
-		stays, err := keepClone(handle, path.Base(file.path), file.size, file.perm()&^cl.umask)
-		if err != nil {
-			return nil, fmt.Errorf("%w: %w", errUntrusted, err)
-		}
-
-		if stays {
-			kept = append(kept, file.path)
-		}
-	}
-
-	return kept, nil
 }
 
 // removeUnexpected lists the clone of dir, handle, and removes every entry that
@@ -543,8 +542,9 @@ type topRun struct {
 }
 
 // cloneTops clones the tops, the largest pure directories of the source, and
-// returns the eligible files that stayed in the clones, sorted, and the files
-// that no clone covers: the per-file pass handles those.
+// returns the eligible files of the tops it kept, sorted, and the files that no
+// clone covers: the per-file pass handles those. Each file of a kept top is
+// checked on its clone when it is recorded.
 //
 // A top that can't be cloned or kept is removed and its files stay in the
 // second list. If the first clone that is tried fails as "unsupported", the
@@ -641,8 +641,8 @@ func (r *topRun) cloneAll(ctx context.Context, tops []string, workers int) error
 	return r.stopper.err
 }
 
-// doTop clones top, cleans the clone, and records the files that stay. A clone
-// that can't stay is removed.
+// doTop clones top, cleans the clone, and adds the eligible files of a clone
+// that stays to the kept ones. A clone that can't stay is removed.
 func (r *topRun) doTop(ctx context.Context, top string) {
 	if ctx.Err() != nil || r.stopper.stopped.Load() || r.noDirs.Load() || !r.cloneOne(top) {
 		return

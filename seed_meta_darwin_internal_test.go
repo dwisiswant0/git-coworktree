@@ -60,13 +60,13 @@ func TestCloneSafeMetadata(t *testing.T) {
 
 			parent := openDir(t, dir)
 
-			file := openCloneSource(parent, "f", 5, want)
+			file := openCheckoutFile(parent, "f", 5, want)
 			if file != nil {
 				_ = file.Close()
 			}
 
 			if (file != nil) != tcase.ok {
-				t.Errorf("openCloneSource opened = %v, want %v", file != nil, tcase.ok)
+				t.Errorf("openCheckoutFile opened = %v, want %v", file != nil, tcase.ok)
 			}
 
 			// Only a BSD flag is visible on the clone: keepClone doesn't read
@@ -78,6 +78,45 @@ func TestCloneSafeMetadata(t *testing.T) {
 
 			if kept == tcase.flag {
 				t.Errorf("keepClone = %v, want %v", kept, !tcase.flag)
+			}
+		})
+	}
+}
+
+// TestCloneChecksSeeMetadata covers the checks on a clone, which the scan of a
+// directory leaves extended attributes to: verify must not record a clone that
+// carries anything but provenance, and checkBatch must remove it before git's
+// refresh.
+func TestCloneChecksSeeMetadata(t *testing.T) {
+	t.Parallel()
+
+	repo, _ := testRepo(t)
+	oid := blobOID(t, repo, "12345")
+	umask := umaskOf(t)
+	want := permFile &^ umask
+
+	for _, tcase := range metaCases() {
+		t.Run(tcase.name, func(t *testing.T) {
+			t.Parallel()
+
+			dir := t.TempDir()
+			put(t, dir, "f", "12345", want)
+			tcase.setup(t, filepath.Join(dir, "f"))
+
+			got := verifyClones(t.Context(), openRoot(t, dir), sha1Format(),
+				[]verifyTarget{{path: "f", oid: oid, perm: want}}, 1)
+			if got[0].ok != tcase.ok {
+				t.Errorf("verified = %v, want %v", got[0].ok, tcase.ok)
+			}
+
+			err := checkBatch(openRoot(t, dir), batch{dir: ".", files: []seedFile{{path: "f", size: 5, exec: false}}}, umask)
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			_, err = os.Lstat(filepath.Join(dir, "f"))
+			if exists := err == nil; exists != tcase.ok {
+				t.Errorf("the clone exists = %v after checkBatch, want %v", exists, tcase.ok)
 			}
 		})
 	}

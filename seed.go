@@ -69,7 +69,13 @@ type seedFile struct {
 // perm returns the mode that git passes to open(2) when it creates the file; the
 // umask applies on top.
 func (f seedFile) perm() os.FileMode {
-	if f.exec {
+	return checkoutPerm(f.exec)
+}
+
+// checkoutPerm returns the mode that git passes to open(2) for a file that is
+// executable or not; the umask applies on top.
+func checkoutPerm(exec bool) os.FileMode {
+	if exec {
 		return permExec
 	}
 
@@ -98,8 +104,8 @@ type seeder struct {
 	listing *job[[]byte]
 	// hashers is the number of workers that verify the clones.
 	hashers int
-	// inTops is the number of clones that came with a directory clone in the
-	// last seed. Only tests read it.
+	// inTops is the number of eligible files in the directory clones that the
+	// last seed kept. Only tests read it.
 	inTops int
 	// outcome is what the last seed's patch of the index returned: nil for success,
 	// else why it didn't apply or which check failed. Only tests read it.
@@ -192,8 +198,9 @@ func seedWarning(err error) string {
 }
 
 // seed clones the files of the new worktree's commit oid that qualify, and
-// records them in the new worktree's index. It returns the paths of the clones,
-// sorted. An empty result with no error doesn't mean something went wrong:
+// records them in the new worktree's index. It returns the paths that it
+// cloned, sorted, including those whose clones then fail the checks and are left
+// to git. An empty result with no error doesn't mean something went wrong:
 // seeding also ends silently where it can't apply.
 //
 // The queries that don't depend on each other run at once: the listing of the
@@ -332,7 +339,7 @@ func (s *seeder) cloneAndRecord(ctx context.Context, oid string, cfg seedConfig,
 	}
 
 	if len(cloned) > 0 {
-		recordErr := s.record(ctx, oid, cfg, cloned)
+		recordErr := s.record(ctx, oid, cfg, files, cloned)
 		err = errors.Join(err, recordErr)
 	}
 

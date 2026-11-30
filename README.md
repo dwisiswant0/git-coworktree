@@ -109,7 +109,7 @@ Don't create a worktree:
 ## How `add` saves disk
 
 1. Git creates the worktree without checking it out, locked as `initializing` so that `git worktree prune` leaves it alone.
-2. git-coworktree clones every tracked file that's unmodified in the source worktree into the new one. On APFS it clones a whole directory with one call when everything in it qualifies, and single files elsewhere. On Linux it clones single files.
+2. git-coworktree clones every tracked file that's unmodified in the source worktree into the new one. On APFS it clones a whole directory with one call when everything in it qualifies by size, mode and BSD flags, and single files elsewhere. On Linux it clones single files.
 3. git-coworktree hashes each clone in parallel and records the ones that match the commit in the index that git wrote with `git read-tree`. Git's `git update-index --really-refresh` does this where the record can't be made; see [Recording the clones](#recording-the-clones).
 4. `git reset --hard`, the step `git worktree add` runs internally, writes whatever is missing or wrong.
 
@@ -117,7 +117,7 @@ The files, index, `ORIG_HEAD`, reflog and output all come from git. Cloning only
 
 The source is the worktree you run the command in. Outside a worktree, such as in a bare repository, it's a linked worktree at the same commit as the new one, or else the first one `git worktree list` shows.
 
-A file is cloned only if checkout would write exactly its bytes and metadata. Git writes the files it converts on checkout: anything with a `filter` (including Git LFS), `ident`, `working-tree-encoding`, or CRLF line endings. It also writes symlinks, submodules, assume-unchanged and skip-worktree entries, and files whose mode, extended attributes or BSD flags differ from what git would create.
+A clone is kept only if checkout would write exactly its bytes and metadata. Git writes the files it converts on checkout: anything with a `filter` (including Git LFS), `ident`, `working-tree-encoding`, or CRLF line endings. It also writes symlinks, submodules, assume-unchanged and skip-worktree entries, and files whose mode, extended attributes or BSD flags differ from what git would create.
 
 `add` runs plain `git worktree add` when:
 
@@ -130,7 +130,7 @@ It makes no clones when the filesystem can't clone, when the new worktree is on 
 
 ### Recording the clones
 
-`git update-index --really-refresh` hashes every clone on one core, and each clone is a new file that nothing has cached. git-coworktree does the hashing itself, with up to 8 workers, and writes the result into the index. For each clone it opens the file without following a symlink, streams as many bytes as `fstat` reports for the open file, and hashes them as a git blob with SHA-1 collision detection, or with SHA-256 in a SHA-256 repository. It stats the file before and after, and accepts it only if the hash is the index's object ID and the stat didn't change. Then it overwrites the ctime, mtime, device, inode, owner and size fields of those entries in the index, sets their assume-valid bit if `core.ignoreStat` is true, as git's checkout does, and leaves every other byte as git wrote it. It writes through `index.lock` and renames the result over `index`, as git does. A clone that fails any of this keeps an empty stat, and `git reset --hard` writes the file again.
+`git update-index --really-refresh` hashes every clone on one core, and each clone is a new file that nothing has cached. git-coworktree does the hashing itself, with up to 8 workers, and writes the result into the index. For each clone it opens the file without following a symlink, streams as many bytes as `fstat` reports for the open file, and hashes them as a git blob with SHA-1 collision detection, or with SHA-256 in a SHA-256 repository. It stats the file before and after, and accepts it only if the hash is the index's object ID, the stat didn't change, and the file has the mode, BSD flags and extended attributes that checkout would give it. Then it overwrites the ctime, mtime, device, inode, owner and size fields of those entries in the index, sets their assume-valid bit if `core.ignoreStat` is true, as git's checkout does, and leaves every other byte as git wrote it. It writes through `index.lock` and renames the result over `index`, as git does. A clone that fails any of this keeps an empty stat, and `git reset --hard` writes the file again.
 
 After the write, it runs two checks. It reads the file back and checks that it holds the bytes it wrote and that those bytes carry their trailer, which git verifies only in `git fsck`. Then it has git read the file with `git ls-files -s --debug -z` and compares every path, mode, object ID, stage and flags, and every stat field, with what it meant to write: the recorded stat and flags for the entries it patched, and for every other entry what `git read-tree` wrote. Git's parser is independent of the one that wrote the file, so it catches a layout mistake that the read-back shares. If git's output doesn't parse as expected, the check fails. If either check fails, it reads the commit into the index again and runs `git update-index --really-refresh`.
 
@@ -139,6 +139,8 @@ After the write, it runs two checks. It reads the file back and checks that it h
 - `coworktree.patchIndex` is `false`;
 - the index has a required extension, such as `link` (split index) or `sdir` (sparse index), or a version or object format that git-coworktree doesn't know;
 - `index.lock` exists.
+
+Whenever the refresh records the clones, `add` first removes every clone that isn't the file checkout would create: the refresh looks at no more of a file's mode than the exec bit, and not at its BSD flags or extended attributes.
 
 Set `coworktree.patchIndex=false` in a git config file to always use `git update-index --really-refresh`, or pass `git -c coworktree.patchIndex=false coworktree add` for one run. Hashing every clone stays the default either way. The final index is the one that `git reset --hard` writes, as for native `add`.
 
@@ -182,7 +184,6 @@ On Windows, `add` is native `add`, so none of these differences apply.
 - A `SIGKILL` leaves a worktree locked as `initializing`, as it does for native `add`. If a source file was being edited while it was cloned, that worktree can hold the uncommitted content. A signal sent to the whole process group, such as Control+C in a terminal, or a second signal sent to `add`, can leave an empty one in a rare case: when it reaches git just after git made the worktree. `git worktree remove --force --force <path>` removes either.
 - On APFS, two tracked names that differ only in Unicode normalization share one file, and the one left on disk can differ from native.
 - A clone keeps the source file's modification time, while a file that git writes gets the current time, so a new worktree can hold both.
-- If a tracked file in the source gains an extended attribute during `add`, its clone can carry it.
 - `include` isn't a `git worktree` subcommand. If git ever adds one, `git coworktree include` still runs this one.
 
 ## License

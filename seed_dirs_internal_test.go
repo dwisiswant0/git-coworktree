@@ -136,9 +136,11 @@ func purityCases() []purityCase {
 		{name: "a file with the wrong size", spoil: func(tree *dirTree) {
 			tree.write(pathABZ, "much longer than the blob\n")
 		}, pure: []string{"c", pathCD, pathCDE}, tops: []string{"c"}},
+		// The scan doesn't read a file's extended attributes: the clone's are
+		// checked when it is recorded.
 		{name: "a file with an extended attribute", spoil: func(tree *dirTree) {
 			setxattr(tree.t, tree.path("c/d/e/u"), "com.example.extra")
-		}, pure: []string{"a", pathPlus}, tops: []string{"a"}},
+		}, pure: allPureDirs(), tops: []string{"a", "c"}},
 		{name: "a file with a BSD flag", spoil: func(tree *dirTree) {
 			setFlag(tree.t, tree.path("c/d/e/u"))
 		}, pure: []string{"a", pathPlus}, tops: []string{"a"}},
@@ -482,7 +484,8 @@ func TestCleanTopListsWhenAStatFails(t *testing.T) {
 	}
 }
 
-// checkCase spoils the clone of "a" and says what cleanTop must do about it.
+// checkCase spoils the clone of "a" and says what cleanTop must do about it. A
+// clone's files are checked when they are recorded, not here.
 type checkCase struct {
 	name      string
 	spoil     func(fix *cleanFixture)
@@ -505,19 +508,12 @@ func checkCases() []checkCase {
 	}
 
 	return []checkCase{
-		check("a file with another mode", pathAX, false, func(fix *cleanFixture) {
-			chmod(fix.t, filepath.Join(fix.dst, pathAX), 0o600)
-		}),
-		check("a file with another size", pathAY, false, func(fix *cleanFixture) {
-			writeFile(fix.t, filepath.Join(fix.dst, pathAY), "short")
-		}),
 		check("a directory with another mode", "", true, func(fix *cleanFixture) {
 			chmod(fix.t, filepath.Join(fix.dst, pathPlus), 0o700)
 		}),
 		check("a directory with a BSD flag", "", true, func(fix *cleanFixture) {
 			setFlag(fix.t, filepath.Join(fix.dst, "a"))
 		}),
-		check("a file that the source lost", pathABZ, false, remove(pathABZ)),
 		check("a directory that the source lost", pathABZ, false, remove(pathPlus)),
 	}
 }
