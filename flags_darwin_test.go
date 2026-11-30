@@ -32,3 +32,22 @@ func setNodump(t *testing.T, path string) {
 		t.Fatal(err)
 	}
 }
+
+// setImmutable sets UF_IMMUTABLE (uchg) on path, a BSD flag that a clone would
+// copy and that keeps even the owner from removing the file. The flag comes off
+// path and copies, such as the same file in a new worktree, before the test's
+// temporary directories are removed.
+func setImmutable(t *testing.T, path string, copies ...string) {
+	t.Helper()
+
+	err := unix.Chflags(path, unix.UF_IMMUTABLE)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	t.Cleanup(func() {
+		for _, p := range append([]string{path}, copies...) {
+			_ = unix.Chflags(p, 0)
+		}
+	})
+}

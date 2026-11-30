@@ -16,3 +16,7 @@ func bsdFlags(_ os.FileInfo) string {
 
 // setNodump does nothing: Linux has no BSD file flags.
 func setNodump(*testing.T, string) {}
+
+// setImmutable does nothing: Linux has no BSD file flags, and a clone there is a
+// new file that copies no inode flags.
+func setImmutable(*testing.T, string, ...string) {}

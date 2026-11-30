@@ -19,3 +19,6 @@ func bsdFlags(_ os.FileInfo) string {
 
 // setNodump does nothing here.
 func setNodump(*testing.T, string) {}
+
+// setImmutable does nothing here.
+func setImmutable(*testing.T, string, ...string) {}

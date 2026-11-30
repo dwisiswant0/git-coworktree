@@ -433,9 +433,11 @@ func setupCasePairs(t *testing.T, sbx *sandbox) {
 // setupDirs adds to setupBasic directories that a whole-directory clone would
 // spoil in different ways, beside plain ones that it may clone. After the commit
 // the source gets an untracked and an ignored file, an untracked symlink, a
-// directory with a BSD flag and one with an extended attribute, and a file with
-// an extended attribute in a directory that is otherwise plain. None of them may
-// reach the new worktree, and the directories keep git's mode there.
+// directory with a BSD flag and one with an extended attribute, and, each in a
+// directory that is otherwise plain, a file with an extended attribute, one with
+// the user-immutable flag (uchg, macOS only), one with mode 0600 where git gives
+// 0644, and one with uncommitted changes. None of them may reach the new
+// worktree, and the directories keep git's mode there.
 func setupDirs(t *testing.T, sbx *sandbox) {
 	t.Helper()
 
@@ -444,7 +446,7 @@ func setupDirs(t *testing.T, sbx *sandbox) {
 	for _, rel := range []string{
 		"pure/a.txt", "pure/sub/b.txt", "pure/sub/deep/c.txt", "untracked/t.txt", "linked/l.txt",
 		"flagged/f.txt", "attributed/x.txt", "mixed/own.txt", "mixed/clean/y.txt", "mixed/dirty/z.txt",
-		"attrfile/plain.txt", "attrfile/x.txt",
+		"attrfile/plain.txt", "attrfile/x.txt", "lockedfile/f.txt", "modefile/f.txt", "edited/e.txt",
 	} {
 		sbx.write(t, "repo/"+rel, rel+"\n", perm644)
 	}
@@ -458,6 +460,13 @@ func setupDirs(t *testing.T, sbx *sandbox) {
 	setNodump(t, sbx.path("repo/flagged"))
 	setXattr(t, sbx.path("repo/attributed"))
 	setXattr(t, sbx.path("repo/attrfile/x.txt"))
+	setImmutable(t, sbx.path("repo/lockedfile/f.txt"), sbx.path("w/lockedfile/f.txt"))
+	sbx.write(t, "repo/edited/e.txt", "changed in the source\n", perm644)
+
+	err := os.Chmod(sbx.path("repo/modefile/f.txt"), 0o600)
+	if err != nil {
+		t.Fatal(err)
+	}
 }
 
 // withStaleStat returns a setup that runs setup and then clears the stat data
