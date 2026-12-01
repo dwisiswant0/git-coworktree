@@ -198,10 +198,12 @@ func seedWarning(err error) string {
 }
 
 // seed clones the files of the new worktree's commit oid that qualify, and
-// records them in the new worktree's index. It returns the paths that it
-// cloned, sorted, including those whose clones then fail the checks and are left
-// to git. An empty result with no error doesn't mean something went wrong:
-// seeding also ends silently where it can't apply.
+// records them in the new worktree's index. It returns, sorted, the paths that
+// the per-file pass cloned and kept, and every eligible file of the directory
+// clones it kept, even one that the source lost before the clone. Any of them
+// can still fail the checks when it is recorded and be left to git. An empty
+// result with no error doesn't mean something went wrong: seeding also ends
+// silently where it can't apply.
 //
 // The queries that don't depend on each other run at once: the listing of the
 // source's index, the listing of the commit's tree, and the configuration, which

@@ -46,7 +46,9 @@ func CloneFile(src, dstDir *os.File, name string, _ os.FileMode) error {
 // inside the tree are cloned as symlinks.
 //
 // Like [CloneFile], the clone copies mode, xattrs and BSD flags of every
-// entry, so the caller must check the tree beforehand.
+// entry. The caller must check beforehand what it can't undo on the clone, such
+// as UF_IMMUTABLE, which keeps a file from being removed, and check the rest on
+// the clone before it relies on it.
 func CloneDir(srcParent, dstParent *os.File, name string) error {
 	err := checkName(name)
 	if err != nil {
