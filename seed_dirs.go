@@ -376,8 +376,8 @@ type cleaner struct {
 // the symlinks that clonefile copies as symlinks.
 //
 // Every directory is checked again on the clone: the source can change between
-// the scan and the clone, and a clone copies a directory's mode and flags. The
-// files aren't checked here. Each is checked on the clone when it is recorded,
+// the scan and the clone, and a clone copies a directory's mode, flags and
+// extended attributes. The files aren't checked here. Each is checked on the clone when it is recorded,
 // by verifyFile or by checkClones, which also covers a file that the source lost
 // after the scan or replaced with another.
 func (cl cleaner) cleanTop(ctx context.Context, top string) ([]string, int, error) {
@@ -437,6 +437,10 @@ func (cl cleaner) cleanDir(dir string) ([]string, bool, error) {
 
 	if !matchesDir(&stat, permDir&^cl.umask) {
 		return nil, false, fmt.Errorf("%w: directory %s has other mode or flags than git gives", errUntrusted, dir)
+	}
+
+	if !xattrsCloneSafe(int(handle.Fd())) {
+		return nil, false, fmt.Errorf("%w: directory %s has extended attributes that git doesn't give", errUntrusted, dir)
 	}
 
 	now, statErr := cl.stat(dir)

@@ -514,6 +514,9 @@ func checkCases() []checkCase {
 		check("a directory with a BSD flag", "", true, func(fix *cleanFixture) {
 			setFlag(fix.t, filepath.Join(fix.dst, "a"))
 		}),
+		check("a directory with an extended attribute", "", true, func(fix *cleanFixture) {
+			setxattr(fix.t, filepath.Join(fix.dst, pathPlus), "com.example.extra")
+		}),
 		check("a directory that the source lost", pathABZ, false, remove(pathPlus)),
 	}
 }

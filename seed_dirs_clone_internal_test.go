@@ -197,6 +197,9 @@ func changeCases() []changeCase {
 		{name: "a directory's flags", unrecorded: nil, inTops: 2, edit: func(fix *seedFixture) {
 			setFlag(fix.t, filepath.Join(fix.repo, "pure/sub/deep"))
 		}},
+		{name: "a directory's extended attributes", unrecorded: nil, inTops: 2, edit: func(fix *seedFixture) {
+			setxattr(fix.t, filepath.Join(fix.repo, "pure/sub"), "com.example.extra")
+		}},
 	}
 }
 
@@ -338,6 +341,10 @@ func TestSeedChecksWhatTheSourceChangedBeforeTheClone(t *testing.T) {
 				info, statErr := os.Stat(filepath.Join(fix.wt, "pure/sub"))
 				if statErr != nil || info.Mode().Perm() != permDir&^fix.umask {
 					t.Errorf("pure/sub is %v (%v), want git's mode", info.Mode().Perm(), statErr)
+				}
+
+				if !xattrsCloneSafe(int(openDir(t, filepath.Join(fix.wt, "pure/sub")).Fd())) {
+					t.Error("pure/sub has extended attributes that git doesn't give a directory")
 				}
 			})
 		}

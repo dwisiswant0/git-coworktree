@@ -185,7 +185,6 @@ On Windows, `add` is native `add`, so none of these differences apply.
 - On APFS, two tracked names that differ only in Unicode normalization share one file, and the one left on disk can differ from native.
 - A clone keeps the source file's modification time, while a file that git writes gets the current time, so a new worktree can hold both.
 - On macOS, if a tracked file in the source gets the `uchg` flag while `add` clones its directory, the clone carries the flag, and `git reset --hard` can't replace it. `add` fails with `error: unable to unlink old '<file>': Operation not permitted` and `fatal: Could not reset index file to revision 'HEAD'.`, and leaves the new directory behind. It isn't a worktree any more, so `git worktree remove` refuses it, and `rm -rf` can't delete the locked file. Run `chflags -R nouchg <path>`, then `rm -rf <path>`.
-- On macOS, if a tracked directory in the source gains an extended attribute while `add` clones it, the new worktree's directory keeps the attribute. Nothing reports it, and `git status` is clean.
 - `include` isn't a `git worktree` subcommand. If git ever adds one, `git coworktree include` still runs this one.
 
 ## License
