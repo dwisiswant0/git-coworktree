@@ -150,15 +150,15 @@ I measured `git coworktree add` against `git worktree add` on an Apple M5 Pro, o
 
 | Repository (tracked files) | New worktree's commit | `git worktree add` | `git coworktree add` | Disk used |
 |---|---|---|---|---|
-| next.js (35,510) | The source's | 4.04 s | 3.41 s (0.84×) | 297–298 MiB → 21 MiB (93% less) |
-| next.js | `HEAD~200` | 3.99 s | 3.75 s (0.94×) | 296 MiB → 71 MiB (76% less) |
-| linux v6.12 (86,680) | The source's | 9.15 s | 5.87 s (0.64×) | 1,655 MiB → 38–39 MiB (98% less) |
-| rust (64,958) | The source's | 6.06 s | 4.46 s (0.74×) | 458–459 MiB → 31 MiB (93% less) |
-| rust | `HEAD~200` | 5.85 s | 7.07 s (1.21×) | 449 MiB → 149 MiB (67% less) |
+| next.js (35,510) | The source's | 4.57 s | 3.15 s (0.69×) | 298 MiB → 21–22 MiB (93% less) |
+| next.js | `HEAD~200` | 4.56 s | 3.65 s (0.80×) | 297–298 MiB → 71–72 MiB (76% less) |
+| linux v6.12 (86,680) | The source's | 10.59 s | 4.73 s (0.45×) | 1,655–1,656 MiB → 39 MiB (98% less) |
+| rust (64,958) | The source's | 6.90 s | 3.57 s (0.52×) | 459 MiB → 31–33 MiB (93% less) |
+| rust | `HEAD~200` | 6.73 s | 7.29 s (1.08×) | 449 MiB → 149–150 MiB (67% less) |
 
-`HEAD~200` follows first parents: it's 200 commits back on next.js, but 6,444 on rust, which merges. The load average was about 4.4 when the runs started and when they ended, and standard deviations were 0.03 to 0.45 s.
+`HEAD~200` follows first parents: it's 200 commits back on next.js, but 6,444 on rust, which merges. The load average was 1.8 when the runs started and 3.3 when they ended, and standard deviations were 0.07 to 0.17 s, except 0.90 s for native `add` of next.js, from one run of 7.42 s.
 
-Native `add` writes every file. git-coworktree clones them instead, which writes no file data, and hashes the clones on up to 8 workers. In a traced `add` of linux, git-coworktree's own work, mostly cloning and hashing, took 5.1 s, and git's check of the written index 0.08 s. The savings shrink as the new worktree's commit diverges from the source's, because only files that are the same in both get cloned. Whole-directory clones also need every file in a directory to match. They held 99.8% of the cloned files on rust at the source's commit, and 24% at `HEAD~200`.
+Native `add` writes every file. git-coworktree clones them instead, which writes no file data, and hashes the clones on up to 8 workers. In three traced `add`s of linux, git-coworktree's own work, mostly cloning and hashing, took 4.0 to 5.2 s, and git's check of the written index 0.08 s. The savings shrink as the new worktree's commit diverges from the source's, because only files that are the same in both get cloned. Whole-directory clones also need every file in a directory to match. They held 99.9% of the cloned files on rust at the source's commit, and 24% at `HEAD~200`.
 
 On Linux, I measured the same way on XFS with `reflink=1`, at the same commits, on a CI runner with 4 vCPUs (AMD EPYC 9455), kernel 6.14 and git 2.55.0. The file system was on a loop-mounted image. Standard deviations were 0.06 to 0.86 s, and both disk runs gave the same figure.
 
