@@ -5,6 +5,7 @@ package main_test
 import (
 	"maps"
 	"os"
+	"runtime"
 	"slices"
 	"strings"
 	"testing"
@@ -179,10 +180,21 @@ func placeScenarios() []scenario {
 // changes, and the states of the source that the clone must not reflect.
 func seedScenarios() []scenario {
 	crlf := withAttributes("*.txt eol=crlf", nil)
-	// The files of setupDirs that keep their clone in either recording path.
+	// The files of setupDirs that keep their clone in either recording path, and
+	// those that git writes, because the source isn't what checkout creates.
 	dirsShared := []string{
 		bigFile, "pure/a.txt", "pure/sub/b.txt", "pure/sub/deep/c.txt", "untracked/t.txt", "linked/l.txt",
 		"mixed/clean/y.txt", "attrfile/plain.txt", "a.txt",
+	}
+	dirsUnshared := []string{"modefile/f.txt", "edited/e.txt"}
+
+	if runtime.GOOS == "linux" {
+		// A clone on Linux copies no extended attributes, so x.txt keeps its
+		// clone, and comparing it with native's catches a clone that carries
+		// one: nothing checks the clones before git's refresh on Linux.
+		dirsShared = append(dirsShared, "attrfile/x.txt")
+	} else {
+		dirsUnshared = append(dirsUnshared, "attrfile/x.txt", "lockedfile/f.txt")
 	}
 
 	return []scenario{
@@ -192,10 +204,10 @@ func seedScenarios() []scenario {
 			sharing(bigFile, "meta/plain.txt", "private/inside.txt", "a.txt").notSharing("meta/group.txt"),
 		addScenario("source metadata at another commit", setupMetadata, "-d", "../w", "other"),
 		addScenario("directories that a whole clone would spoil", setupDirs, "../w").
-			sharing(dirsShared...),
+			sharing(dirsShared...).notSharing(dirsUnshared...),
 		// Git's refresh records a clone without looking at its extended attributes.
 		addScenario("directories that a whole clone would spoil, recorded by git's refresh", setupDirs, "../w").
-			withPre("-c", "coworktree.patchIndex=false").sharing(dirsShared...),
+			withPre("-c", "coworktree.patchIndex=false").sharing(dirsShared...).notSharing(dirsUnshared...),
 		addScenario("directories at another commit", setupDirs, "-d", "../w", "other"),
 		addScenario("assume-unchanged and skip-worktree entries", setupHidden, "../w").
 			sharing(bigFile, "bin/run.sh").notSharing("a.txt"),

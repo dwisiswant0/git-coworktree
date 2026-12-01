@@ -8,6 +8,10 @@ import (
 // on files too: macOS adds it to every file a process creates.
 const provenanceXattr = "com.apple.provenance"
 
+// clonesCopyMetadata is true: clonefile(2) copies a file's mode, BSD flags and
+// extended attributes, and a directory clone copies those of every entry.
+const clonesCopyMetadata = true
+
 // hasBSDFlags reports whether the file has BSD flags, such as UF_HIDDEN. A clone
 // copies them (clonefile(2)); a file that git creates has none.
 func hasBSDFlags(stat *unix.Stat_t) bool {

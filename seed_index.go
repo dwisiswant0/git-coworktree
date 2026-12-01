@@ -61,9 +61,10 @@ func patchTarget(ctx context.Context, dst git) string {
 
 // record makes the new worktree's index describe the clones, whose paths cloned
 // holds, so that "reset --hard" leaves them alone. The first choice is to patch
-// the index that read-tree wrote (patchIndex). If that doesn't apply,
-// removeMismatchedClones removes every file of files that git's refresh would
-// wrongly take for checkout's, and the refresh records the rest. If the patch
+// the index that read-tree wrote (patchIndex). If that doesn't apply, git's
+// refresh records them, after removeMismatchedClones has removed every file of
+// files that the refresh would wrongly take for checkout's, where clones copy
+// metadata that the refresh doesn't look at (clonesCopyMetadata). If the patch
 // wrote the index and a check failed, the index is read from the tree first,
 // because the file can't be trusted. Neither fallback prints anything: the
 // refresh child is what shows it.
@@ -85,9 +86,11 @@ func (s *seeder) record(ctx context.Context, oid string, cfg seedConfig, files [
 		}
 	}
 
-	err := s.removeMismatchedClones(ctx, files)
-	if err != nil {
-		return err
+	if clonesCopyMetadata {
+		err := s.removeMismatchedClones(ctx, files)
+		if err != nil {
+			return err
+		}
 	}
 
 	// With core.ignoreStat, checkout marks every entry it writes
@@ -103,7 +106,7 @@ func (s *seeder) record(ctx context.Context, oid string, cfg seedConfig, files [
 	// Flag order matters: --really-refresh applies the flags before it, and
 	// "--really-refresh -q" exits 1 for a file that needs an update
 	// (update-index.c:741-746, 944-962).
-	_, err = s.dst.query(ctx, "update-index", "-q", "--really-refresh")
+	_, err := s.dst.query(ctx, "update-index", "-q", "--really-refresh")
 
 	return err
 }

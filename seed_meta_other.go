@@ -16,3 +16,9 @@ func hasBSDFlags(*unix.Stat_t) bool {
 func xattrsCloneSafe(int) bool {
 	return true
 }
+
+// clonesCopyMetadata is false: FICLONE copies data only, into a file that this
+// program creates with checkout's mode, and there are no directory clones. A
+// clone can't carry anything that git's refresh would miss, and keepClone has
+// checked its size and mode.
+const clonesCopyMetadata = false
