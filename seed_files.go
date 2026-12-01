@@ -286,25 +286,21 @@ func (r *cloneRun) cloneFile(srcDir, dstDir *os.File, file seedFile) (bool, erro
 	return keepClone(dstDir, name, file.size, want)
 }
 
-// openCheckoutFile opens the file name in dir if it is the file that git's
-// checkout would create for the blob, and returns nil otherwise. It must be a
-// regular file (never a symlink: the open fails on one) that has the blob's size
-// and what git would give it in mode, BSD flags and extended attributes. A clone
-// copies all of them, so a source must pass before it is cloned, and a clone
-// before git's refresh records it (checkClones).
-func openCheckoutFile(dir *os.File, name string, size int64, want os.FileMode) *os.File {
-	// O_NONBLOCK keeps open(2) from waiting on a FIFO that replaced the file.
-	const flags = unix.O_RDONLY | unix.O_NOFOLLOW | unix.O_CLOEXEC | unix.O_NONBLOCK
+// openFlags opens a file to check it: the open fails on a symlink
+// (O_NOFOLLOW), and O_NONBLOCK keeps it from waiting on a FIFO that replaced the
+// file.
+const openFlags = unix.O_RDONLY | unix.O_NOFOLLOW | unix.O_CLOEXEC | unix.O_NONBLOCK
 
-	fileFD, err := unix.Openat(int(dir.Fd()), name, flags, 0)
+// openCheckoutFile opens the file name in dir if it is the file that git's
+// checkout would create for the blob (isCheckoutFile), and returns nil
+// otherwise.
+func openCheckoutFile(dir *os.File, name string, size int64, want os.FileMode) *os.File {
+	fileFD, err := unix.Openat(int(dir.Fd()), name, openFlags, 0)
 	if err != nil {
 		return nil
 	}
 
-	var stat unix.Stat_t
-
-	err = unix.Fstat(fileFD, &stat)
-	if err != nil || !matchesCheckout(&stat, size, want) || !xattrsCloneSafe(fileFD) {
+	if !isCheckoutFile(fileFD, size, want) {
 		_ = unix.Close(fileFD)
 
 		return nil
@@ -313,13 +309,24 @@ func openCheckoutFile(dir *os.File, name string, size int64, want os.FileMode) *
 	return os.NewFile(uintptr(fileFD), name)
 }
 
-// checkClones removes every file of files from the new worktree that isn't the
-// file git's checkout would create, with workers goroutines. It runs before
-// git's refresh records the clones, because the refresh takes a file as up to
-// date from its content and stat, and doesn't look at its extended attributes,
-// BSD flags or permission bits other than the exec bit. A directory clone
-// copies all of these from its source, and only the size, mode and flags were
-// checked before it was made.
+// isCheckoutFile reports whether the open file fileFD is the file that git's
+// checkout would create for a blob of size bytes: a regular file of that size
+// with what git would give it in mode, BSD flags and extended attributes. A
+// clone copies all of them, so a source must pass before it is cloned, and a
+// clone before git's refresh records it (removeMismatchedClones).
+func isCheckoutFile(fileFD int, size int64, want os.FileMode) bool {
+	var stat unix.Stat_t
+
+	return unix.Fstat(fileFD, &stat) == nil && matchesCheckout(&stat, size, want) && xattrsCloneSafe(fileFD)
+}
+
+// removeMismatchedClones removes every file of files from the new worktree that
+// isn't the file git's checkout would create, with workers goroutines. It runs
+// before git's refresh records the clones, because the refresh takes a file as
+// up to date from its content and stat, and doesn't look at its extended
+// attributes, BSD flags or permission bits other than the exec bit. A directory
+// clone copies all of these from its source, and only the size, mode and flags
+// were checked before it was made.
 //
 // It checks every eligible file, and not only the clones that seeding kept: a
 // directory clone that failed its check and couldn't be removed leaves files
@@ -327,7 +334,7 @@ func openCheckoutFile(dir *os.File, name string, size int64, want os.FileMode) *
 //
 // An error means that a file that doesn't match may remain, so the caller must
 // not run the refresh.
-func (s *seeder) checkClones(ctx context.Context, files []seedFile) error {
+func (s *seeder) removeMismatchedClones(ctx context.Context, files []seedFile) error {
 	dirs, err := newOpener(s.dst.dir)
 	if err != nil {
 		return fmt.Errorf("open the new worktree: %w", err)
@@ -344,7 +351,7 @@ func (s *seeder) checkClones(ctx context.Context, files []seedFile) error {
 	for range s.workers {
 		pool.Go(func() {
 			for work := range jobs {
-				err := checkBatch(dirs, work, s.umask)
+				err := removeMismatchedBatch(dirs, work, s.umask)
 				if err != nil {
 					stop.stop(err)
 				}
@@ -370,9 +377,9 @@ func (s *seeder) checkClones(ctx context.Context, files []seedFile) error {
 	return stop.err
 }
 
-// checkBatch removes every clone of the files of one directory that isn't the
-// file git's checkout would create. A clone that is gone needs nothing.
-func checkBatch(dirs dirOpener, work batch, umask os.FileMode) error {
+// removeMismatchedBatch removes every file of one directory's batch that isn't
+// the file git's checkout would create. A file that is absent needs nothing.
+func removeMismatchedBatch(dirs dirOpener, work batch, umask os.FileMode) error {
 	dir, err := dirs.openDir(work.dir)
 	if errors.Is(err, os.ErrNotExist) {
 		return nil
@@ -384,17 +391,26 @@ func checkBatch(dirs dirOpener, work batch, umask os.FileMode) error {
 
 	defer func() { _ = dir.Close() }()
 
+	dirFD := int(dir.Fd())
+
 	for _, file := range work.files {
 		name := path.Base(file.path)
 
-		clone := openCheckoutFile(dir, name, file.size, file.perm()&^umask)
-		if clone != nil {
-			_ = clone.Close()
-
+		fileFD, openErr := unix.Openat(dirFD, name, openFlags, 0)
+		if errors.Is(openErr, unix.ENOENT) {
 			continue
 		}
 
-		err = unix.Unlinkat(int(dir.Fd()), name, 0)
+		if openErr == nil {
+			matches := isCheckoutFile(fileFD, file.size, file.perm()&^umask)
+			_ = unix.Close(fileFD)
+
+			if matches {
+				continue
+			}
+		}
+
+		err = unix.Unlinkat(dirFD, name, 0)
 		if err != nil && !errors.Is(err, unix.ENOENT) {
 			return fmt.Errorf("remove the clone of %s: %w", file.path, err)
 		}

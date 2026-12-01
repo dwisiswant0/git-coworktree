@@ -248,9 +248,9 @@ func scanDir(ctx context.Context, src *base, plan dirPlan, umask os.FileMode, di
 //
 // A file is checked by its stat alone: type, size, mode and BSD flags. Its
 // extended attributes are checked on the clone, when the clone is recorded
-// (verifyFile, or checkClones before git's refresh), because reading them here
-// would cost an open and a close per file. Flags can't wait: a clone copies
-// them, and "reset --hard" can't replace a clone that has UF_IMMUTABLE.
+// (verifyFile, or removeMismatchedClones before git's refresh), because reading
+// them here would cost an open and a close per file. Flags can't wait: a clone
+// copies them, and "reset --hard" can't replace a clone that has UF_IMMUTABLE.
 func entriesPure(handle *os.File, entries []os.DirEntry, dir string, plan dirPlan, umask os.FileMode) ([]string, bool) {
 	handleFD := int(handle.Fd())
 
@@ -377,9 +377,10 @@ type cleaner struct {
 //
 // Every directory is checked again on the clone: the source can change between
 // the scan and the clone, and a clone copies a directory's mode, flags and
-// extended attributes. The files aren't checked here. Each is checked on the clone when it is recorded,
-// by verifyFile or by checkClones, which also covers a file that the source lost
-// after the scan or replaced with another.
+// extended attributes. The files aren't checked here. Each is checked on the
+// clone when it is recorded, by verifyFile or by removeMismatchedClones, which
+// also covers a file that the source lost after the scan or replaced with
+// another.
 func (cl cleaner) cleanTop(ctx context.Context, top string) ([]string, int, error) {
 	var (
 		kept   []string

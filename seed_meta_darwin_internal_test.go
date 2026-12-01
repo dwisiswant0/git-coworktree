@@ -85,8 +85,8 @@ func TestCloneSafeMetadata(t *testing.T) {
 
 // TestCloneChecksSeeMetadata covers the checks on a clone, which the scan of a
 // directory leaves extended attributes to: verify must not record a clone that
-// carries anything but provenance, and checkBatch must remove it before git's
-// refresh.
+// carries anything but provenance, and removeMismatchedBatch must remove it
+// before git's refresh.
 func TestCloneChecksSeeMetadata(t *testing.T) {
 	t.Parallel()
 
@@ -109,14 +109,16 @@ func TestCloneChecksSeeMetadata(t *testing.T) {
 				t.Errorf("verified = %v, want %v", got[0].ok, tcase.ok)
 			}
 
-			err := checkBatch(openRoot(t, dir), batch{dir: ".", files: []seedFile{{path: "f", size: 5, exec: false}}}, umask)
+			clone := []seedFile{{path: "f", size: 5, exec: false}}
+
+			err := removeMismatchedBatch(openRoot(t, dir), batch{dir: ".", files: clone}, umask)
 			if err != nil {
 				t.Fatal(err)
 			}
 
 			_, err = os.Lstat(filepath.Join(dir, "f"))
 			if exists := err == nil; exists != tcase.ok {
-				t.Errorf("the clone exists = %v after checkBatch, want %v", exists, tcase.ok)
+				t.Errorf("the clone exists = %v after removeMismatchedBatch, want %v", exists, tcase.ok)
 			}
 		})
 	}

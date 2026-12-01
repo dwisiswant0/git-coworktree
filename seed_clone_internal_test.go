@@ -835,7 +835,7 @@ func openDirFiles(t *testing.T, want os.FileMode) string {
 	return dir
 }
 
-func TestOpenCloneSource(t *testing.T) {
+func TestOpenCheckoutFile(t *testing.T) {
 	t.Parallel()
 
 	want := os.FileMode(0o666) &^ umaskOf(t)
@@ -958,10 +958,10 @@ func TestKeepCloneMissing(t *testing.T) {
 	}
 }
 
-// TestCheckBatch covers the check before git's refresh: of the clones of
-// 5-byte blobs, only the regular file with checkout's mode and that size stays.
-// A clone that is gone needs nothing.
-func TestCheckBatch(t *testing.T) {
+// TestRemoveMismatchedBatch covers the removal before git's refresh: of the
+// clones of 5-byte blobs, only the regular file with checkout's mode and that
+// size stays. A clone that is gone needs nothing.
+func TestRemoveMismatchedBatch(t *testing.T) {
 	t.Parallel()
 
 	umask := umaskOf(t)
@@ -989,7 +989,7 @@ func TestCheckBatch(t *testing.T) {
 		files = append(files, seedFile{path: name, size: 5, exec: false})
 	}
 
-	err = checkBatch(openRoot(t, dir), batch{dir: ".", files: files}, umask)
+	err = removeMismatchedBatch(openRoot(t, dir), batch{dir: ".", files: files}, umask)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -997,14 +997,14 @@ func TestCheckBatch(t *testing.T) {
 	for name, want := range stays {
 		_, err = os.Lstat(filepath.Join(dir, name))
 		if exists := err == nil; exists != want {
-			t.Errorf("%s exists = %v after checkBatch, want %v", name, exists, want)
+			t.Errorf("%s exists = %v after removeMismatchedBatch, want %v", name, exists, want)
 		}
 	}
 }
 
-// TestCheckBatchUnremovable covers a clone that is no file and can't be removed
+// TestRemoveMismatchedBatchUnremovable covers a clone that is no file and can't be removed
 // as one: the refresh must not run while it is there.
-func TestCheckBatchUnremovable(t *testing.T) {
+func TestRemoveMismatchedBatchUnremovable(t *testing.T) {
 	t.Parallel()
 
 	dir := t.TempDir()
@@ -1014,9 +1014,11 @@ func TestCheckBatchUnremovable(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	err = checkBatch(openRoot(t, dir), batch{dir: ".", files: []seedFile{{path: "clone", size: 5, exec: false}}}, 0)
+	clone := []seedFile{{path: "clone", size: 5, exec: false}}
+
+	err = removeMismatchedBatch(openRoot(t, dir), batch{dir: ".", files: clone}, 0)
 	if err == nil {
-		t.Error("checkBatch of a directory succeeded, want an error")
+		t.Error("removeMismatchedBatch of a directory succeeded, want an error")
 	}
 }
 

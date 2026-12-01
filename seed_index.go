@@ -62,11 +62,11 @@ func patchTarget(ctx context.Context, dst git) string {
 // record makes the new worktree's index describe the clones, whose paths cloned
 // holds, so that "reset --hard" leaves them alone. The first choice is to patch
 // the index that read-tree wrote (patchIndex). If that doesn't apply,
-// checkClones removes every file of files that git's refresh would wrongly take
-// for checkout's, and the refresh records the rest. If the patch wrote the index
-// and a check failed, the index is read from the tree first, because the file
-// can't be trusted. Neither fallback prints anything: the refresh child is what
-// shows it.
+// removeMismatchedClones removes every file of files that git's refresh would
+// wrongly take for checkout's, and the refresh records the rest. If the patch
+// wrote the index and a check failed, the index is read from the tree first,
+// because the file can't be trusted. Neither fallback prints anything: the
+// refresh child is what shows it.
 func (s *seeder) record(ctx context.Context, oid string, cfg seedConfig, files []seedFile, cloned []string) error {
 	if cfg.index != "" {
 		s.outcome = s.patchIndex(ctx, oid, cfg, cloned)
@@ -85,7 +85,7 @@ func (s *seeder) record(ctx context.Context, oid string, cfg seedConfig, files [
 		}
 	}
 
-	err := s.checkClones(ctx, files)
+	err := s.removeMismatchedClones(ctx, files)
 	if err != nil {
 		return err
 	}
