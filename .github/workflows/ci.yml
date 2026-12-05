@@ -33,7 +33,12 @@ jobs:
         with:
           go-version-file: go.mod
       - run: go vet ./...
-      - run: go test -race ./...
+      # On windows-latest the disk is NTFS, so only the "unsupported" clone path
+      # can run. ReFS / Dev Drive clones stay local (see docs/CONTRIBUTING.md).
+      - name: test
+        env:
+          COWORKTREE_TEST_NOREFLINK_DIRS: ${{ matrix.os == 'windows-latest' && runner.temp || '' }}
+        run: go test -race ./...
 
   reflink-linux:
     # Loop mounts give the clone tests XFS and btrfs, which reflink, and

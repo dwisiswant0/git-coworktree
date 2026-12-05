@@ -1,5 +1,3 @@
-//go:build !windows
-
 package main
 
 import (
@@ -9,8 +7,6 @@ import (
 	"fmt"
 	"math"
 	"slices"
-
-	"golang.org/x/sys/unix" //nolint:depguard // x/sys is a declared dependency; the stat that the index records comes from its Stat_t.
 )
 
 // This file reads and patches the index that "git read-tree" writes. It knows
@@ -75,18 +71,6 @@ type statData struct {
 	dev, ino            uint32
 	uid, gid            uint32
 	size                uint32
-}
-
-// statDataOf returns the fields that git records for a file, truncated to 32 bits
-// as fill_stat_data does (statinfo.c).
-//
-//nolint:gosec // The truncation is the point: the index has 32 bits for each field.
-func statDataOf(stat *unix.Stat_t) statData {
-	return statData{
-		ctimeSec: uint32(stat.Ctim.Sec), ctimeNsec: uint32(stat.Ctim.Nsec),
-		mtimeSec: uint32(stat.Mtim.Sec), mtimeNsec: uint32(stat.Mtim.Nsec),
-		dev: uint32(stat.Dev), ino: uint32(stat.Ino), uid: stat.Uid, gid: stat.Gid, size: uint32(stat.Size),
-	}
 }
 
 // cacheEntry is one entry of the index that parseIndex read, which git calls a

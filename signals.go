@@ -57,7 +57,7 @@ func cancelSignal(ctx context.Context) os.Signal {
 // The watcher goroutine is the only reader of the signal channel until disarm
 // returns, and pending the only one after: disarm waits for the goroutine.
 func armCleanupSignals() (
-	context.Context, context.Context, func() (syscall.Signal, bool), func() (syscall.Signal, bool),
+	context.Context, context.Context, func() (os.Signal, bool), func() (os.Signal, bool),
 ) {
 	ctx, cancel := context.WithCancelCause(context.Background())
 	repeated, cancelRepeated := context.WithCancelCause(context.Background())
@@ -86,7 +86,7 @@ func armCleanupSignals() (
 
 	var stopWatching sync.Once
 
-	disarm := func() (syscall.Signal, bool) {
+	disarm := func() (os.Signal, bool) {
 		stopWatching.Do(func() {
 			close(quit)
 			<-stopped
@@ -95,7 +95,7 @@ func armCleanupSignals() (
 		return pending(ctx, cancel, notified)
 	}
 
-	release := func() (syscall.Signal, bool) {
+	release := func() (os.Signal, bool) {
 		defer cancel(nil)
 		defer cancelRepeated(nil)
 
@@ -142,14 +142,19 @@ const shellSignalBase = 128
 // Go's runtime dumps stacks on SIGQUIT and ignores a SIGPIPE raised this way,
 // so for those two, and as a backstop for the rest, the process exits with 128
 // plus the signal number, which shells report the same way.
-func dieFromSignal(sig syscall.Signal) {
-	if sig != syscall.SIGQUIT && sig != syscall.SIGPIPE {
-		signal.Reset(sig)
+func dieFromSignal(sig os.Signal) {
+	sys, ok := sig.(syscall.Signal)
+	if !ok {
+		os.Exit(shellSignalBase + int(syscall.SIGINT))
+	}
 
-		_ = syscall.Kill(syscall.Getpid(), sig)
+	if sys != syscall.SIGQUIT && sys != syscall.SIGPIPE {
+		signal.Reset(sys)
+
+		_ = syscall.Kill(syscall.Getpid(), sys)
 
 		time.Sleep(time.Second)
 	}
 
-	os.Exit(shellSignalBase + int(sig))
+	os.Exit(shellSignalBase + int(sys))
 }

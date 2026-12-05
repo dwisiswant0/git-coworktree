@@ -10,6 +10,7 @@ builds:
     goos:
       - darwin
       - linux
+      - windows
     goarch:
       - amd64
       - arm64
@@ -21,6 +22,9 @@ builds:
 
 archives:
   - formats: [tar.gz]
+    format_overrides:
+      - goos: windows
+        formats: [zip]
 
 # The release workflow sets ATTESTED when its attest step runs, so only an
 # attested release tells users how to verify it.
@@ -32,8 +36,9 @@ release:
     Each archive has a build provenance attestation. To check that an archive was built in this repository, run:
 
     ```sh
-    gh attestation verify git-coworktree_{{ .Version }}_<os>_<arch>.tar.gz -R dwisiswant0/git-coworktree
+    gh attestation verify git-coworktree_{{ .Version }}_<os>_<arch>.<ext> -R dwisiswant0/git-coworktree
     ```
 
-    `<os>` is `darwin` or `linux`, and `<arch>` is `amd64` or `arm64`.
+    `<os>` is `darwin`, `linux`, or `windows`, and `<arch>` is `amd64` or `arm64`.
+    `<ext>` is `tar.gz` on darwin and linux, and `zip` on windows.
     {{- end }}

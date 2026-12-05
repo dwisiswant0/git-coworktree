@@ -8,21 +8,26 @@ import (
 	"os/exec"
 	"os/signal"
 	"strings"
-)
 
-var errIncludeUnsupported = errors.New("include is not supported on Windows")
+	"go.dw1.io/git-coworktree/internal/reflink" //nolint:depguard // the module's own clone primitive; depguard's default list denies every non-stdlib import.
+)
 
 // readUmask returns 0: Windows has no umask, and nothing here uses one.
 func readUmask() os.FileMode {
 	return 0
 }
 
-// dispatch runs the subcommand named by args[0]. git-coworktree doesn't clone on
-// Windows, so every subcommand but "include", which git doesn't have, is git's
-// own.
-func dispatch(runner git, args []string, _ os.FileMode) error {
-	if len(args) > 0 && args[0] == subInclude {
-		return errIncludeUnsupported
+// dispatch runs the subcommand named by args[0]. "add" and "include" use the
+// copy-on-write path when the volume supports block cloning; every other
+// subcommand is git's own.
+func dispatch(runner git, args []string, umask os.FileMode) error {
+	if len(args) > 0 {
+		switch args[0] {
+		case subAdd:
+			return runAdd(runner, args[1:], umask)
+		case subInclude:
+			return runInclude(runner, args[1:], reflink.CloneTree)
+		}
 	}
 
 	return execWorktree(runner, args)
@@ -31,10 +36,6 @@ func dispatch(runner git, args []string, _ os.FileMode) error {
 // execWorktree runs "git worktree <args>" as a child with this process's
 // standard streams and environment, and waits for it. Windows can't replace a
 // process, so the exit status goes back through an *exitError.
-//
-// A Ctrl+C reaches git too, because both processes share the console, and git
-// cleans up on it. This process swallows the signal, so that it doesn't exit
-// before git has.
 func execWorktree(runner git, args []string) error {
 	interrupts := make(chan os.Signal, 1)
 
@@ -50,7 +51,8 @@ func execWorktree(runner git, args []string) error {
 	cmd.Stderr = os.Stderr
 
 	err := cmd.Run()
-	if exit, ok := errors.AsType[*exec.ExitError](err); ok {
+	var exit *exec.ExitError
+	if errors.As(err, &exit) {
 		return &exitError{args: strings.Join(argv, " "), code: exit.ExitCode()}
 	}
 

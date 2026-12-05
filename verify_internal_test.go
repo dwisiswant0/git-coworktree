@@ -18,6 +18,12 @@ import (
 // hello is the content of the files that most verify cases name.
 const hello = "hello\n"
 
+// twoLines is a two-line blob, and twoLinesCRLF is its CRLF form.
+const (
+	twoLines     = "one\ntwo\n"
+	twoLinesCRLF = "one\r\ntwo\r\n"
+)
+
 // lstatOf returns the stat of path, without following a symlink.
 func lstatOf(t *testing.T, path string) unix.Stat_t {
 	t.Helper()
@@ -317,6 +323,133 @@ func TestVerifyClonesCanceled(t *testing.T) {
 		[]verifyTarget{{path: "a", oid: blobOID(t, repo, "a\n"), perm: putPerm}}, 2)
 	if got[0].ok {
 		t.Error("a file verified after the context was canceled")
+	}
+}
+
+// TestCRLFFormOK checks which files hold the CRLF form of their blob: the blob
+// with a CR before each LF, and no byte that checkout would leave as it is.
+func TestCRLFFormOK(t *testing.T) {
+	t.Parallel()
+
+	repo, _ := testRepo(t)
+
+	for _, tcase := range []struct {
+		name string
+		file string
+		blob string
+		want bool
+	}{
+		{name: "text", file: twoLinesCRLF, blob: twoLines, want: true},
+		{name: "one line", file: "x\r\n", blob: "x\n", want: true},
+		{name: "tab", file: "a\tb\r\n", blob: "a\tb\n", want: true},
+		{name: "bytes over 0x7f", file: "\xc3\xa9\r\n", blob: "\xc3\xa9\n", want: true},
+		{name: "LF file", file: twoLines, blob: twoLines, want: false},
+		{name: "bare LF", file: "one\r\ntwo\n", blob: twoLines, want: false},
+		{name: "lone CR", file: "a\rb\r\n", blob: "a\rb\n", want: false},
+		{name: "CR at the end", file: "a\r\n\r", blob: "a\n", want: false},
+		{name: "two CRs", file: "a\r\r\n", blob: "a\n", want: false},
+		{name: "no line break", file: "abc", blob: "abc", want: false},
+		{name: "no bytes", file: "", blob: "", want: false},
+		{name: "longer than the blob", file: "one\r\ntwo\r\nthree\r\n", blob: twoLines, want: false},
+		{name: "other content", file: "one\r\nTWO\r\n", blob: twoLines, want: false},
+		{name: "NUL", file: "a\x00\r\n", blob: "a\x00\n", want: false},
+		{name: "DEL", file: "a\x7f\r\n", blob: "a\x7f\n", want: false},
+		{name: "control", file: "a\x01\r\n", blob: "a\x01\n", want: false},
+		{name: "blob with a CR", file: "a\r\nb\r\n", blob: "a\r\nb\r\n", want: false},
+	} {
+		t.Run(tcase.name, func(t *testing.T) {
+			t.Parallel()
+
+			v := newVerifier(sha1Format())
+
+			got := v.crlfFormOK(strings.NewReader(tcase.file), int64(len(tcase.blob)), blobOID(t, repo, tcase.blob))
+			if got != tcase.want {
+				t.Errorf("crlfFormOK(%q) of the blob %q = %v, want %v", tcase.file, tcase.blob, got, tcase.want)
+			}
+		})
+	}
+}
+
+// crlfFormRoot makes the files that TestVerifyClonesCRLFForm verifies, in a new
+// directory, and returns that directory.
+func crlfFormRoot(t *testing.T) string {
+	t.Helper()
+
+	root := t.TempDir()
+
+	putFile(t, root, "crlf.txt", twoLinesCRLF)
+	putFile(t, root, "lf.txt", twoLines)
+	putFile(t, root, "other.txt", "one\r\nTWO\r\n")
+	putFile(t, root, "plain.txt", twoLinesCRLF)
+
+	err := os.Symlink("crlf.txt", filepath.Join(root, "link.txt"))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	err = os.Mkdir(filepath.Join(root, "adir"), 0o750)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	return root
+}
+
+// TestVerifyClonesCRLFForm checks the targets that must hold the CRLF form of
+// their blob: a file that does verifies and stays, and one that doesn't is removed,
+// whether or not it is there. A file that isn't a CRLF-form target is left alone.
+func TestVerifyClonesCRLFForm(t *testing.T) {
+	t.Parallel()
+
+	repo, _ := testRepo(t)
+	root := crlfFormRoot(t)
+
+	oid := blobOID(t, repo, twoLines)
+	targets := []verifyTarget{
+		{path: "crlf.txt", oid: oid, perm: putPerm, size: 8, crlfForm: true},
+		{path: "lf.txt", oid: oid, perm: putPerm, size: 8, crlfForm: true},
+		{path: "other.txt", oid: oid, perm: putPerm, size: 8, crlfForm: true},
+		{path: "link.txt", oid: oid, perm: putPerm, size: 8, crlfForm: true},
+		{path: "absent.txt", oid: oid, perm: putPerm, size: 8, crlfForm: true},
+		{path: "nodir/x.txt", oid: oid, perm: putPerm, size: 8, crlfForm: true},
+		{path: "adir", oid: oid, perm: putPerm, size: 8, crlfForm: true},
+		{path: "plain.txt", oid: oid, perm: putPerm, size: 8, crlfForm: false},
+	}
+
+	got := verifyClones(t.Context(), openRoot(t, root), sha1Format(), targets, 2)
+
+	for idx, tcase := range []struct {
+		name    string
+		ok      bool
+		gone    bool
+		failed  bool
+		remains bool
+	}{
+		{name: "crlf.txt", ok: true, gone: false, failed: false, remains: true},
+		{name: "lf.txt", ok: false, gone: true, failed: false, remains: false},
+		{name: "other.txt", ok: false, gone: true, failed: false, remains: false},
+		{name: "link.txt", ok: false, gone: true, failed: false, remains: false},
+		{name: "absent.txt", ok: false, gone: true, failed: false, remains: false},
+		{name: "nodir/x.txt", ok: false, gone: true, failed: false, remains: false},
+		{name: "adir", ok: false, gone: false, failed: true, remains: true},
+		{name: "plain.txt", ok: false, gone: false, failed: false, remains: true},
+	} {
+		res := got[idx]
+
+		if res.ok != tcase.ok || res.gone != tcase.gone || (res.err != nil) != tcase.failed {
+			t.Errorf("%s: ok, gone, failed = %v, %v, %v; want %v, %v, %v",
+				tcase.name, res.ok, res.gone, res.err != nil, tcase.ok, tcase.gone, tcase.failed)
+		}
+
+		_, statErr := os.Lstat(filepath.Join(root, tcase.name))
+		if remains := statErr == nil; remains != tcase.remains {
+			t.Errorf("%s exists = %v after verifyClones, want %v", tcase.name, remains, tcase.remains)
+		}
+	}
+
+	stat := lstatOf(t, filepath.Join(root, "crlf.txt"))
+	if want := statDataOf(&stat); got[0].stat != want {
+		t.Errorf("crlf.txt: stat = %+v, want the file's %+v", got[0].stat, want)
 	}
 }
 

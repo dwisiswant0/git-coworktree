@@ -111,7 +111,7 @@ func TestCloneChecksSeeMetadata(t *testing.T) {
 
 			clone := []seedFile{{path: "f", size: 5, exec: false}}
 
-			err := removeMismatchedBatch(openRoot(t, dir), batch{dir: ".", files: clone}, umask)
+			_, err := removeMismatchedBatch(openRoot(t, dir), batch{dir: ".", files: clone}, umask)
 			if err != nil {
 				t.Fatal(err)
 			}

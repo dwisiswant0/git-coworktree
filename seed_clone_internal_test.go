@@ -23,6 +23,10 @@ import (
 // goodName is the file of openDirFiles that passes every check.
 const goodName = "good"
 
+// biggerName is the file of openDirFiles that holds more bytes than the 5-byte
+// size most openCases give.
+const biggerName = "big"
+
 // The files that eligibleSetup commits.
 const (
 	keyAutocrlf = "core.autocrlf"
@@ -365,8 +369,12 @@ func configCases() []configCase {
 		{name: "core.eol=native", config: []string{keyEOL, "native"}, want: true},
 		{name: "core.autocrlf=true", config: []string{keyAutocrlf, "true"}, want: false},
 		{name: "core.autocrlf=yes", config: []string{keyAutocrlf, "yes"}, want: false},
-		{name: "core.eol=crlf", config: []string{keyEOL, valueCRLF}, want: false},
-		{name: "core.eol=CRLF", config: []string{keyEOL, "CRLF"}, want: false},
+		{name: "core.eol=crlf", config: []string{keyEOL, valueCRLF}, want: true},
+		{name: "core.eol=CRLF", config: []string{keyEOL, "CRLF"}, want: true},
+		{
+			name: "core.autocrlf=true and core.eol=crlf", config: []string{keyAutocrlf, "true", keyEOL, valueCRLF},
+			want: false,
+		},
 		{name: "core.sparseCheckout", config: []string{"core.sparseCheckout", "true"}, want: false},
 	}
 }
@@ -795,7 +803,8 @@ type openCase struct {
 func openCases(want os.FileMode) []openCase {
 	return []openCase{
 		{name: goodName, size: 5, want: want, ok: true},
-		{name: "big", size: 5, want: want, ok: false},
+		{name: biggerName, size: -1, want: want, ok: true},
+		{name: biggerName, size: 5, want: want, ok: false},
 		{name: goodName, size: 6, want: want, ok: false},
 		{name: goodName, size: 5, want: 0o600, ok: false},
 		{name: "private", size: 5, want: want, ok: false},
@@ -814,7 +823,7 @@ func openDirFiles(t *testing.T, want os.FileMode) string {
 	dir := t.TempDir()
 
 	put(t, dir, goodName, "12345", want)
-	put(t, dir, "big", "123456", want)
+	put(t, dir, biggerName, "123456", want)
 	put(t, dir, "private", "12345", 0o600)
 
 	err := os.Symlink(goodName, filepath.Join(dir, fileLink))
@@ -958,9 +967,32 @@ func TestKeepCloneMissing(t *testing.T) {
 	}
 }
 
+// TestKeepCloneOfCRLFForm covers a CRLF-form clone, which is larger than its blob:
+// its size isn't checked, and its mode is.
+func TestKeepCloneOfCRLFForm(t *testing.T) {
+	t.Parallel()
+
+	want := os.FileMode(0o666) &^ umaskOf(t)
+	dir := t.TempDir()
+	put(t, dir, "clone", "one\r\ntwo\r\n", want)
+
+	kept, err := keepClone(openDir(t, dir), "clone", -1, want)
+	if err != nil || !kept {
+		t.Errorf("keepClone of a CRLF-form clone = %v, %v; want it kept", kept, err)
+	}
+}
+
+// crlfName is the clone that TestRemoveMismatchedBatch treats as a CRLF-form file.
+const crlfName = "crlf"
+
+// modeName is the clone that TestRemoveMismatchedBatch makes with a mode that
+// checkout doesn't write.
+const modeName = "mode"
+
 // TestRemoveMismatchedBatch covers the removal before git's refresh: of the
 // clones of 5-byte blobs, only the regular file with checkout's mode and that
-// size stays. A clone that is gone needs nothing.
+// size stays, and a CRLF-form clone goes whatever it holds. A clone that is gone
+// needs nothing, and the paths that go are returned.
 func TestRemoveMismatchedBatch(t *testing.T) {
 	t.Parallel()
 
@@ -969,10 +1001,11 @@ func TestRemoveMismatchedBatch(t *testing.T) {
 	dir := t.TempDir()
 
 	put(t, dir, "ok", "12345", want)
-	put(t, dir, "mode", "12345", want^0o020)
+	put(t, dir, modeName, "12345", want^0o020)
 	put(t, dir, "size", "123456", want)
+	put(t, dir, crlfName, "12345", want)
 
-	err := os.Symlink("ok", filepath.Join(dir, "link"))
+	err := os.Symlink("ok", filepath.Join(dir, fileLink))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -982,16 +1015,24 @@ func TestRemoveMismatchedBatch(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	stays := map[string]bool{"ok": true, "mode": false, "size": false, "link": false, "fifo": false, "absent": false}
+	stays := map[string]bool{
+		"ok": true, modeName: false, "size": false, "fifo": false, crlfName: false, "absent": false, fileLink: false,
+	}
 	files := make([]seedFile, 0, len(stays))
 
 	for name := range stays {
-		files = append(files, seedFile{path: name, size: 5, exec: false})
+		files = append(files, seedFile{path: name, size: 5, oid: nil, exec: false, crlfForm: name == crlfName})
 	}
 
-	err = removeMismatchedBatch(openRoot(t, dir), batch{dir: ".", files: files}, umask)
+	removed, err := removeMismatchedBatch(openRoot(t, dir), batch{dir: ".", files: files}, umask)
 	if err != nil {
 		t.Fatal(err)
+	}
+
+	slices.Sort(removed)
+
+	if want := []string{crlfName, "fifo", fileLink, modeName, "size"}; !slices.Equal(removed, want) {
+		t.Errorf("removeMismatchedBatch removed %q, want %q", removed, want)
 	}
 
 	for name, want := range stays {
@@ -1016,7 +1057,7 @@ func TestRemoveMismatchedBatchUnremovable(t *testing.T) {
 
 	clone := []seedFile{{path: "clone", size: 5, exec: false}}
 
-	err = removeMismatchedBatch(openRoot(t, dir), batch{dir: ".", files: clone}, 0)
+	_, err = removeMismatchedBatch(openRoot(t, dir), batch{dir: ".", files: clone}, 0)
 	if err == nil {
 		t.Error("removeMismatchedBatch of a directory succeeded, want an error")
 	}

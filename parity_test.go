@@ -218,6 +218,15 @@ func seedScenarios() []scenario {
 		addScenario("core.autocrlf=true", setupBasic, "../w").withPre("-c", "core.autocrlf=true").
 			withoutSharing(),
 		addScenario("core.autocrlf=input", setupBasic, "../w").withPre("-c", "core.autocrlf=input").sharing(bigFile, "a.txt"),
+		addScenario("core.autocrlf=true with a CRLF checkout", setupCRLFCheckout, "../w").
+			withPre("-c", "core.autocrlf=true").
+			sharing(crlfBigFile, "a.txt", "dir/b.txt", "bin/run.sh").notSharing(bigFile),
+		addScenario("core.autocrlf=true with a CRLF checkout at another commit", setupCRLFCheckout, "-d", "../w", "other").
+			withPre("-c", "core.autocrlf=true"),
+		addScenario("core.autocrlf=true with a CRLF checkout, without the patch", setupCRLFCheckout, "../w").
+			withPre("-c", "core.autocrlf=true", "-c", patchIndexOff).withoutSharing(),
+		addScenario("core.eol=crlf", setupBasic, "../w").withPre("-c", "core.eol=crlf").
+			sharing(bigFile, "a.txt", "dir/b.txt", "bin/run.sh"),
 		addScenario("core.eol=crlf with text=auto", withAttributes("* text=auto", nil), "../w").
 			withPre("-c", "core.eol=crlf").withoutSharing(),
 		// Checkout reads attributes from this tree before the index; check-attr

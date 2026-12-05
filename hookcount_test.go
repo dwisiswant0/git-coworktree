@@ -86,6 +86,9 @@ func garbledCheckEnv(sbx *sandbox) []string {
 // patchIndexOff turns off the patch of the index, so that git's refresh records the clones.
 const patchIndexOff = "coworktree.patchIndex=false"
 
+// autocrlfOn makes checkout write text files with CRLF line endings.
+const autocrlfOn = "core.autocrlf=true"
+
 // nativeIndexHookRuns is how often "git worktree add" runs the post-index-change
 // hook in every case below: the "reset --hard" that ends it writes the index once.
 const nativeIndexHookRuns = 1
@@ -125,8 +128,25 @@ func TestAddRunsThePostIndexChangeHook(t *testing.T) {
 		// No file of the source is one that the commit has, and read-tree still runs
 		// before that is known: read-tree and reset.
 		{"no file to clone", setupNoOverlap, []string{"-d", pathW, changedBranch}, nil, nil, 2},
-		// A checkout that converts to CRLF isn't seeded: reset only.
-		{"not seeded", setupBasic, []string{pathW}, []string{"-c", "core.autocrlf=true"}, nil, 1},
+		// Under core.autocrlf=true the commit is still read into the index, but the
+		// LF files of setupBasic are no larger than their blobs, so none is cloned:
+		// read-tree and reset.
+		{
+			"LF files under core.autocrlf=true, none cloned", setupBasic, []string{pathW},
+			[]string{"-c", autocrlfOn}, nil, 2,
+		},
+		// The CRLF files are cloned and recorded by patching the index: read-tree
+		// and reset.
+		{
+			"CRLF checkout cloned under core.autocrlf=true", setupCRLFCheckout, []string{pathW},
+			[]string{"-c", autocrlfOn}, nil, 2,
+		},
+		// Without the patch nothing verifies a CRLF-form clone, so none is made:
+		// read-tree and reset.
+		{
+			"CRLF checkout, none cloned without the patch", setupCRLFCheckout, []string{pathW},
+			[]string{"-c", autocrlfOn, "-c", patchIndexOff}, nil, 2,
+		},
 	}
 
 	for _, tcase := range cases {

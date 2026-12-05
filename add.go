@@ -1,5 +1,3 @@
-//go:build !windows
-
 package main
 
 import (
@@ -13,7 +11,6 @@ import (
 	"slices"
 	"strconv"
 	"strings"
-	"syscall"
 
 	"github.com/spf13/pflag" //nolint:depguard // pflag is a declared dependency; it parses the options of "worktree add".
 
@@ -502,8 +499,8 @@ func hooksDir(ctx context.Context, runner git) (string, error) {
 // signalGuard is the handler that armCleanupSignals arms, from the point of
 // view of the code that ends it.
 type signalGuard struct {
-	disarm  func() (syscall.Signal, bool)
-	release func() (syscall.Signal, bool)
+	disarm  func() (os.Signal, bool)
+	release func() (os.Signal, bool)
 }
 
 // end stops catching signals and returns err, or dies from the signal that

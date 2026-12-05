@@ -1,10 +1,7 @@
-//go:build !windows
-
 package main
 
 import (
 	"context"
-	"errors"
 	"fmt"
 	"os"
 	"path"
@@ -12,8 +9,6 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
-
-	"golang.org/x/sys/unix" //nolint:depguard // x/sys is a declared dependency; it opens and checks files relative to a directory.
 
 	"go.dw1.io/git-coworktree/internal/reflink" //nolint:depguard // the module's own clone primitive; depguard's default list denies every non-stdlib import.
 )
@@ -263,12 +258,16 @@ func (r *cloneRun) cloneFile(srcDir, dstDir *os.File, file seedFile) (bool, erro
 	name := path.Base(file.path)
 	want := file.perm() &^ r.umask
 
-	src := openCheckoutFile(srcDir, name, file.size, want)
+	src := openCheckoutFile(srcDir, name, file.checkSize(), want)
 	if src == nil {
 		return false, nil
 	}
 
 	defer func() { _ = src.Close() }()
+
+	if file.crlfForm && !largerThan(src, file.size) {
+		return false, nil
+	}
 
 	err := r.clone(src, dstDir, name, file.perm())
 
@@ -283,181 +282,14 @@ func (r *cloneRun) cloneFile(srcDir, dstDir *os.File, file seedFile) (bool, erro
 		return false, nil
 	}
 
-	return keepClone(dstDir, name, file.size, want)
+	return keepClone(dstDir, name, file.checkSize(), want)
 }
 
-// openFlags opens a file to check it: the open fails on a symlink
-// (O_NOFOLLOW), and O_NONBLOCK keeps it from waiting on a FIFO that replaced the
-// file.
-const openFlags = unix.O_RDONLY | unix.O_NOFOLLOW | unix.O_CLOEXEC | unix.O_NONBLOCK
+// largerThan reports whether the open file src is larger than size bytes. The CRLF
+// form of a blob with an LF is larger than the blob by one byte per LF, so a source
+// that isn't can't pass crlfFormOK, and it need not be cloned.
+func largerThan(src *os.File, size int64) bool {
+	info, err := src.Stat()
 
-// openCheckoutFile opens the file name in dir if it is the file that git's
-// checkout would create for the blob (isCheckoutFile), and returns nil
-// otherwise.
-func openCheckoutFile(dir *os.File, name string, size int64, want os.FileMode) *os.File {
-	fileFD, err := unix.Openat(int(dir.Fd()), name, openFlags, 0)
-	if err != nil {
-		return nil
-	}
-
-	if !isCheckoutFile(fileFD, size, want) {
-		_ = unix.Close(fileFD)
-
-		return nil
-	}
-
-	return os.NewFile(uintptr(fileFD), name)
-}
-
-// isCheckoutFile reports whether the open file fileFD is the file that git's
-// checkout would create for a blob of size bytes: a regular file of that size
-// with what git would give it in mode, BSD flags and extended attributes. A
-// clone copies all of them, so a source must pass before it is cloned, and a
-// clone before git's refresh records it (removeMismatchedClones).
-func isCheckoutFile(fileFD int, size int64, want os.FileMode) bool {
-	var stat unix.Stat_t
-
-	return unix.Fstat(fileFD, &stat) == nil && matchesCheckout(&stat, size, want) && xattrsCloneSafe(fileFD)
-}
-
-// removeMismatchedClones removes every file of files from the new worktree that
-// isn't the file git's checkout would create, with workers goroutines. It runs
-// before git's refresh records the clones, because the refresh takes a file as
-// up to date from its content and stat, and doesn't look at its extended
-// attributes, BSD flags or permission bits other than the exec bit. A directory
-// clone copies all of these from its source, and only the size, mode and flags
-// were checked before it was made.
-//
-// It checks every eligible file, and not only the clones that seeding kept: a
-// directory clone that failed its check and couldn't be removed leaves files
-// behind too. A file that was never cloned is absent, which passes.
-//
-// An error means that a file that doesn't match may remain, so the caller must
-// not run the refresh.
-func (s *seeder) removeMismatchedClones(ctx context.Context, files []seedFile) error {
-	dirs, err := newOpener(s.dst.dir)
-	if err != nil {
-		return fmt.Errorf("open the new worktree: %w", err)
-	}
-
-	defer dirs.close()
-
-	var stop stopper
-
-	jobs := make(chan batch)
-
-	var pool sync.WaitGroup
-
-	for range s.workers {
-		pool.Go(func() {
-			for work := range jobs {
-				err := removeMismatchedBatch(dirs, work, s.umask)
-				if err != nil {
-					stop.stop(err)
-				}
-			}
-		})
-	}
-
-	for _, work := range groupByDir(files) {
-		if stop.stopped.Load() || ctx.Err() != nil {
-			break
-		}
-
-		jobs <- work
-	}
-
-	close(jobs)
-	pool.Wait()
-
-	if ctx.Err() != nil {
-		return fmt.Errorf("seeding canceled: %w", context.Cause(ctx))
-	}
-
-	return stop.err
-}
-
-// removeMismatchedBatch removes every file of one directory's batch that isn't
-// the file git's checkout would create. A file that is absent needs nothing.
-func removeMismatchedBatch(dirs dirOpener, work batch, umask os.FileMode) error {
-	dir, err := dirs.openDir(work.dir)
-	if errors.Is(err, os.ErrNotExist) {
-		return nil
-	}
-
-	if err != nil {
-		return fmt.Errorf("open directory: %w", err)
-	}
-
-	defer func() { _ = dir.Close() }()
-
-	dirFD := int(dir.Fd())
-
-	for _, file := range work.files {
-		name := path.Base(file.path)
-
-		fileFD, openErr := unix.Openat(dirFD, name, openFlags, 0)
-		if errors.Is(openErr, unix.ENOENT) {
-			continue
-		}
-
-		if openErr == nil {
-			matches := isCheckoutFile(fileFD, file.size, file.perm()&^umask)
-			_ = unix.Close(fileFD)
-
-			if matches {
-				continue
-			}
-		}
-
-		err = unix.Unlinkat(dirFD, name, 0)
-		if err != nil && !errors.Is(err, unix.ENOENT) {
-			return fmt.Errorf("remove the clone of %s: %w", file.path, err)
-		}
-	}
-
-	return nil
-}
-
-// keepClone checks the clone that was just made, name in dir, and removes it
-// unless it matches what a checkout would create. The source can change between
-// its check and the clone, and a clone with other content, size, mode or flags
-// could pass git's refresh: under "text=auto eol=lf", a CRLF file whose blob has
-// LF does. It reports whether the clone stays.
-func keepClone(dir *os.File, name string, size int64, want os.FileMode) (bool, error) {
-	dirFD := int(dir.Fd())
-
-	var stat unix.Stat_t
-
-	err := unix.Fstatat(dirFD, name, &stat, unix.AT_SYMLINK_NOFOLLOW)
-	if err == nil && matchesCheckout(&stat, size, want) {
-		return true, nil
-	}
-
-	err = unix.Unlinkat(dirFD, name, 0)
-	if err != nil && !errors.Is(err, unix.ENOENT) {
-		return false, fmt.Errorf("remove the clone of %s: %w", name, err)
-	}
-
-	return false, nil
-}
-
-// matchesCheckout reports whether stat describes the file that git's checkout
-// creates for a blob of the given size: hasCheckoutMode, and that size.
-func matchesCheckout(stat *unix.Stat_t, size int64, want os.FileMode) bool {
-	return stat.Size == size && hasCheckoutMode(stat, want)
-}
-
-// hasCheckoutMode reports whether stat describes a regular file with exactly the
-// permission bits want, no setuid, setgid or sticky bit, and no BSD flags, as
-// git's checkout creates it.
-func hasCheckoutMode(stat *unix.Stat_t, want os.FileMode) bool {
-	mode := modeBits(stat.Mode)
-
-	return mode&unix.S_IFMT == unix.S_IFREG && mode&0o7777 == uint32(want) && !hasBSDFlags(stat)
-}
-
-// modeBits widens Stat_t.Mode, whose type differs between platforms.
-func modeBits[T ~uint16 | ~uint32](mode T) uint32 {
-	return uint32(mode)
+	return err == nil && info.Size() > size
 }

@@ -132,6 +132,16 @@ func eligibleFiles() []string {
 	return []string{fileNone, fileOK, fileExe, fileDeep}
 }
 
+// eligibleSeedFiles are the files that eligibleSetup makes, as seeding lists them.
+func eligibleSeedFiles() []seedFile {
+	return []seedFile{
+		{path: fileNone, size: 0, oid: nil, exec: false, crlfForm: false},
+		{path: fileOK, size: 3, oid: nil, exec: false, crlfForm: false},
+		{path: fileExe, size: 10, oid: nil, exec: true, crlfForm: false},
+		{path: fileDeep, size: 7, oid: nil, exec: false, crlfForm: false},
+	}
+}
+
 // seedWith seeds the fixture's new worktree and checks the usual: no error, and
 // the files of eligibleSetup cloned.
 func seedWith(t *testing.T, fix *seedFixture) *seeder {
@@ -459,7 +469,7 @@ func TestPatchIndexSkips(t *testing.T) {
 			oid := tcase.prepare(t, fix, index)
 
 			before, readErr := os.ReadFile(index) //nolint:gosec // The test's own index.
-			err := seed.patchIndex(t.Context(), oid, patchConfig(index), eligibleFiles())
+			_, err := seed.patchIndex(t.Context(), oid, patchConfig(index), eligibleSeedFiles())
 
 			if !errors.Is(err, errPatchSkipped) {
 				t.Errorf("patchIndex = %v, want errPatchSkipped", err)

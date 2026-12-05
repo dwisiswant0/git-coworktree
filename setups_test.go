@@ -24,6 +24,13 @@ const (
 // on any file system.
 const bigFile = "big.dat"
 
+// crlfBigFile is a tracked text file large enough not to be stored inline on
+// btrfs (see bigFile). setupCRLFCheckout checks it out under core.autocrlf=true,
+// so it holds CRLF, and a scenario that expects those clones to share blocks can
+// name it. bigFile has no LF, so it is not the CRLF form of its blob and is left
+// to git under that setting.
+const crlfBigFile = "crlf-big.txt"
+
 // setupBasic creates "repo" with a commit on main, and a branch "other" that
 // differs from it in every way a checkout has to reproduce: modified, added and
 // removed files, flipped exec bits, and file/symlink and file/directory swaps.
@@ -347,6 +354,45 @@ func setupCRLFSource(t *testing.T, sbx *sandbox) {
 
 	sbx.write(t, "repo/crlf.txt", "one\r\ntwo\r\n", perm644)
 	commitAll(t, sbx, "crlf file")
+}
+
+// setupCRLFCheckout is setupBasic checked out again under core.autocrlf=true, so
+// that its text files hold CRLF while their blobs hold LF, as on a Windows
+// checkout. A new worktree under the same setting writes the same bytes.
+func setupCRLFCheckout(t *testing.T, sbx *sandbox) {
+	t.Helper()
+
+	setupBasic(t, sbx)
+
+	sbx.write(t, "repo/"+crlfBigFile, strings.Repeat("line\n", 4096), perm644)
+	commitAll(t, sbx, "large text file")
+
+	// Reset leaves a file alone when its stat matches the index, so the files
+	// already in the worktree are removed first, and reset writes them under the
+	// setting.
+	entries, err := os.ReadDir(sbx.path("repo"))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	for _, entry := range entries {
+		if entry.Name() == ".git" {
+			continue
+		}
+
+		err = os.RemoveAll(sbx.path("repo/" + entry.Name()))
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// The setting belongs to the repository, as it does on Windows, so the status
+	// that the parity check takes of the source reads its files as the checkout
+	// wrote them. Without it, git rehashes each file that the reset wrote in the
+	// same second as the index, and reports it modified, so the status would
+	// depend on the clock.
+	sbx.git(t, "repo", "config", "core.autocrlf", "true")
+	sbx.git(t, "repo", "reset", "-q", "--hard")
 }
 
 // setupIdent commits a file that "ident" expands on checkout. The source holds

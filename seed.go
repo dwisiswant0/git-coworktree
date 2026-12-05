@@ -1,14 +1,14 @@
-//go:build !windows
-
 package main
 
 import (
 	"bytes"
 	"context"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"os"
 	"path"
+	"runtime"
 	"slices"
 	"strconv"
 	"strings"
@@ -25,8 +25,10 @@ import (
 //
 // A clone is kept only if it provably holds the bytes a checkout would write:
 // the source file is unmodified, the commit has the same blob at the same path,
-// no conversion applies, and the sizes match. The clone is then hashed, and the
-// index records it (see record), so that git skips it on reset.
+// and checkout writes the blob as it is, or its CRLF form for a text file under
+// core.autocrlf=true (see withoutConversion). The clone is then hashed against
+// those bytes, and the index records it (see record), so that git skips it on
+// reset.
 
 // File modes of the entries that seeding clones, as "git ls-files -s" and
 // "git ls-tree" print them. Symlinks (120000) and gitlinks (160000) never are.
@@ -63,7 +65,22 @@ var (
 type seedFile struct {
 	path string // slash-separated, relative to the worktree root
 	size int64  // size of the blob
+	oid  []byte // object ID of the blob
 	exec bool
+	// crlfForm is set when checkout writes the blob with a CR before each LF. The
+	// clone is then larger than the blob, so its size can't be checked; its
+	// content is (see crlfFormOK).
+	crlfForm bool
+}
+
+// checkSize returns the size that a clone must have, or -1 for a file whose
+// clone is larger than the blob.
+func (f seedFile) checkSize() int64 {
+	if f.crlfForm {
+		return -1
+	}
+
+	return f.size
 }
 
 // perm returns the mode that git passes to open(2) when it creates the file; the
@@ -253,7 +270,7 @@ func (s *seeder) seed(ctx context.Context, oid string) ([]string, error) {
 		return nil, err
 	}
 
-	files, err = s.withoutConversion(ctx, files)
+	files, err = s.withoutConversion(ctx, cfg, files)
 	if err != nil {
 		return nil, err
 	}
@@ -341,11 +358,49 @@ func (s *seeder) cloneAndRecord(ctx context.Context, oid string, cfg seedConfig,
 	}
 
 	if len(cloned) > 0 {
-		recordErr := s.record(ctx, oid, cfg, files, cloned)
+		gone, recordErr := s.record(ctx, oid, cfg, files, filesAt(files, cloned))
+		cloned = withoutPaths(cloned, gone)
 		err = errors.Join(err, recordErr)
 	}
 
 	return cloned, err
+}
+
+// filesAt returns the files whose paths are in paths, in the order of paths.
+func filesAt(files []seedFile, paths []string) []seedFile {
+	byPath := make(map[string]seedFile, len(files))
+	for _, file := range files {
+		byPath[file.path] = file
+	}
+
+	found := make([]seedFile, 0, len(paths))
+
+	for _, rel := range paths {
+		if file, ok := byPath[rel]; ok {
+			found = append(found, file)
+		}
+	}
+
+	return found
+}
+
+// withoutPaths returns paths without the entries of gone, keeping their order.
+func withoutPaths(paths, gone []string) []string {
+	if len(gone) == 0 {
+		return paths
+	}
+
+	absent := make(map[string]bool, len(gone))
+	for _, rel := range gone {
+		absent[rel] = true
+	}
+
+	return slices.DeleteFunc(paths, func(rel string) bool { return absent[rel] })
+}
+
+// anyCRLFForm reports whether one of files is a CRLF-form file.
+func anyCRLFForm(files []seedFile) bool {
+	return slices.ContainsFunc(files, func(file seedFile) bool { return file.crlfForm })
 }
 
 // seedConfig holds the configuration that decides whether seeding applies.
@@ -366,10 +421,25 @@ type seedConfig struct {
 }
 
 // seeds reports whether seeding applies. A sparse checkout would make "reset
-// --hard" delete clones outside the patterns (unpack-trees.c:565-578). Where
-// checkout converts to CRLF, a clone of the source's LF file would differ.
+// --hard" delete clones outside the patterns (unpack-trees.c:565-578).
 func (c seedConfig) seeds() bool {
-	return !c.sparse && lfOutput(c.autocrlf, c.eol)
+	return !c.sparse
+}
+
+// textCRLF reports whether checkout writes CRLF for a text file: one whose text
+// attribute is set or auto, and whose eol attribute is unspecified. That is so
+// under core.autocrlf=true and under core.eol=crlf, and with neither, the native
+// line ending applies, which is CRLF on Windows. Git compares core.eol without
+// regard to case, and reads an unknown value as native.
+func (c seedConfig) textCRLF() bool {
+	switch {
+	case c.autocrlf, strings.EqualFold(c.eol, valueCRLF):
+		return true
+	case strings.EqualFold(c.eol, valueLF):
+		return false
+	default:
+		return runtime.GOOS == "windows"
+	}
 }
 
 // readSeedConfig reads the configuration of the new worktree, which includes the
@@ -436,15 +506,6 @@ func autocrlfIsTrue(ctx context.Context, dst git) (bool, error) {
 	}
 
 	return configBool(ctx, dst, "core.autocrlf", false)
-}
-
-// lfOutput reports whether a checkout writes LF line endings for every file that
-// has no "eol" attribute. core.autocrlf=true and core.eol=crlf make it write
-// CRLF; "input", "native" (LF on Unix), "lf" and the default don't
-// (convert.c:161-196, 1356-1362). Git compares the values without regard to
-// case.
-func lfOutput(autocrlf bool, eol string) bool {
-	return !autocrlf && !strings.EqualFold(eol, valueCRLF)
 }
 
 // indexEntry is a regular file of the source's index.
@@ -568,7 +629,14 @@ func selectFiles(indexList, treeList []byte, ignoreCase bool) ([]seedFile, error
 			continue
 		}
 
-		files = append(files, seedFile{path: name, size: target.size, exec: entry.mode == modeExec})
+		oid, decodeErr := hex.DecodeString(target.oid)
+		if decodeErr != nil {
+			return nil, fmt.Errorf("%w: ls-tree object ID %q", errMalformed, target.oid)
+		}
+
+		files = append(files, seedFile{
+			path: name, size: target.size, oid: oid, exec: entry.mode == modeExec, crlfForm: false,
+		})
 	}
 
 	slices.SortFunc(files, func(a, b seedFile) int { return strings.Compare(a.path, b.path) })
@@ -631,29 +699,40 @@ const (
 	attrEncoding    = "working-tree-encoding"
 	attrCRLF        = "crlf"
 	attrEOL         = "eol"
+	attrText        = "text"
 	attrUnspecified = "unspecified"
 	attrUnset       = "unset"
 	valueLF         = "lf"
 	valueCRLF       = "crlf"
 )
 
-// conversionAttrs returns the attributes that can make a checkout write other bytes
-// than the blob's, apart from line-ending settings that lfOutput covers. "text"
-// is not among them: with eol unspecified or lf, core.autocrlf not true and
-// core.eol not crlf, every value of "text" writes the blob unchanged
-// (convert.c:161-196, 1319-1362).
+// conversionAttrs returns the attributes that decide what checkout writes for a
+// file: those that can change its bytes, and the line-ending ones.
 func conversionAttrs() []string {
-	return []string{attrFilter, attrIdent, attrEncoding, attrCRLF, attrEOL}
+	return []string{attrFilter, attrIdent, attrEncoding, attrCRLF, attrEOL, attrText}
 }
 
-// withoutConversion drops the files whose attributes make a checkout convert
-// them. For the rest, checkout writes the blob's bytes unchanged. The in-process
-// verification hashes the clone's bytes as they are, so a match with the blob's
-// object ID is "file == blob". Git's refresh, the fallback, applies the clean
-// conversion first, which can only remove CRs. So "clean(file) == blob" and
-// "size(file) == size(blob)" imply "file == blob": refresh establishes the
-// first, and the size checks on the source file and on the clone the second.
-func (s *seeder) withoutConversion(ctx context.Context, files []seedFile) ([]seedFile, error) {
+// checkoutKind is what checkout writes for a file of the commit.
+type checkoutKind int
+
+const (
+	// kindConverted is the zero value. Checkout may write bytes that seeding
+	// doesn't model, so the file is left to git.
+	kindConverted checkoutKind = iota
+	// kindBlob is for a file that checkout writes as the blob.
+	kindBlob
+	// kindCRLF is for a text file that checkout writes with a CR before each LF,
+	// under core.autocrlf=true.
+	kindCRLF
+)
+
+// withoutConversion keeps the files that checkout writes as the blob, and the
+// text files that it writes as the blob's CRLF form, which is marked on the
+// file. The others are left to git. A blob's clone is checked by its size and
+// its content, as it always was, and the CRLF form by its content alone (see
+// crlfFormOK). Without an index to patch, nothing verifies a CRLF-form clone,
+// and git's refresh would keep one that is wrong, so those files are left out.
+func (s *seeder) withoutConversion(ctx context.Context, cfg seedConfig, files []seedFile) ([]seedFile, error) {
 	var paths bytes.Buffer
 
 	for _, f := range files {
@@ -673,41 +752,113 @@ func (s *seeder) withoutConversion(ctx context.Context, files []seedFile) ([]see
 		return nil, err
 	}
 
-	converted, err := convertedPaths(out)
+	kinds, err := checkoutKinds(out, cfg)
 	if err != nil {
 		return nil, err
 	}
 
-	return slices.DeleteFunc(files, func(f seedFile) bool { return converted[f.path] }), nil
+	kept := make([]seedFile, 0, len(files))
+
+	for _, file := range files {
+		switch kinds[file.path] {
+		case kindBlob:
+			kept = append(kept, file)
+		case kindCRLF:
+			if cfg.index != "" {
+				file.crlfForm = true
+				kept = append(kept, file)
+			}
+		case kindConverted:
+		}
+	}
+
+	return kept, nil
 }
 
-// convertedPaths returns the paths that the output of "git check-attr -z"
-// attributes a conversion to. Each record triple is "<path> <attr> <value>".
-func convertedPaths(out []byte) (map[string]bool, error) {
+// checkoutKinds returns the kind of each path in the output of "git check-attr
+// -z". Each record triple is "<path> <attr> <value>", and every path has one
+// triple for each of conversionAttrs.
+func checkoutKinds(out []byte, cfg seedConfig) (map[string]checkoutKind, error) {
 	recs := slices.Collect(splitNUL(out))
 	if len(recs)%checkAttrFields != 0 {
 		return nil, fmt.Errorf("%w: check-attr printed %d records", errMalformed, len(recs))
 	}
 
-	converted := map[string]bool{}
+	attrsOf := map[string]map[string]string{}
 
 	for triple := range slices.Chunk(recs, checkAttrFields) {
-		if converts(string(triple[1]), string(triple[2])) {
-			converted[string(triple[0])] = true
+		name := string(triple[0])
+		if attrsOf[name] == nil {
+			attrsOf[name] = make(map[string]string, len(conversionAttrs()))
+		}
+
+		attrsOf[name][string(triple[1])] = string(triple[2])
+	}
+
+	kinds := make(map[string]checkoutKind, len(attrsOf))
+
+	for name, attrs := range attrsOf {
+		if len(attrs) != len(conversionAttrs()) {
+			return nil, fmt.Errorf("%w: check-attr printed %d attributes for %q", errMalformed, len(attrs), name)
+		}
+
+		kinds[name] = kindOf(attrs, cfg)
+	}
+
+	return kinds, nil
+}
+
+// kindOf returns what checkout writes for a file whose attributes have the values
+// in attrs, under cfg. A set filter, ident, working-tree-encoding or crlf attribute
+// can change the bytes, and so does an eol attribute of crlf; an eol attribute of
+// lf writes the blob. Otherwise the text attribute decides, and it takes precedence
+// over an unset crlf: git reads an unset crlf as binary only where text says nothing.
+func kindOf(attrs map[string]string, cfg seedConfig) checkoutKind {
+	if convertsBytes(attrs) {
+		return kindConverted
+	}
+
+	switch attrs[attrEOL] {
+	case valueCRLF:
+		return kindConverted
+	case valueLF:
+		return kindBlob
+	}
+
+	return textKind(attrs, cfg)
+}
+
+// convertsBytes reports whether an attribute that can change the bytes checkout
+// writes is set.
+func convertsBytes(attrs map[string]string) bool {
+	for _, attr := range []string{attrFilter, attrIdent, attrEncoding, attrCRLF} {
+		if isSet(attrs[attr]) {
+			return true
 		}
 	}
 
-	return converted, nil
+	return false
 }
 
-// converts reports whether an attribute value may change a file on checkout:
-// anything but "unspecified", or "unset" for the attributes that "-attr" turns
-// off. For eol, the value "lf" is safe as well, because the output line ending
-// must be LF.
-func converts(attr, value string) bool {
-	if attr == attrEOL {
-		return value != attrUnspecified && value != valueLF
-	}
+// textKind is kindOf for a file whose eol attribute is neither crlf nor lf.
+func textKind(attrs map[string]string, cfg seedConfig) checkoutKind {
+	switch text := attrs[attrText]; {
+	case text == attrUnset, text == attrUnspecified && attrs[attrCRLF] == attrUnset:
+		return kindBlob
+	case text == attrUnspecified:
+		if cfg.autocrlf {
+			return kindCRLF
+		}
 
+		return kindBlob
+	case cfg.textCRLF():
+		return kindConverted
+	default:
+		return kindBlob
+	}
+}
+
+// isSet reports whether a value that check-attr printed sets its attribute.
+func isSet(value string) bool {
 	return value != attrUnspecified && value != attrUnset
 }

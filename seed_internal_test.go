@@ -293,127 +293,198 @@ func TestSelectFilesMalformed(t *testing.T) {
 	}
 }
 
-// attrCase is the value that "git check-attr" prints for one attribute, and
-// whether seeding must leave the file to git.
-type attrCase struct {
+// attrSetting is an attribute that "git check-attr" prints for a path, with the
+// value it has there.
+type attrSetting struct {
 	attr  string
 	value string
-	want  bool
 }
 
-func attrCases() []attrCase {
-	return []attrCase{
-		{attr: attrFilter, value: attrUnspecified, want: false},
-		{attr: attrFilter, value: attrUnset, want: false},
-		{attr: attrFilter, value: "lfs", want: true},
-		{attr: attrFilter, value: valueSet, want: true},
-		{attr: attrIdent, value: attrUnspecified, want: false},
-		{attr: attrIdent, value: attrUnset, want: false},
-		{attr: attrIdent, value: valueSet, want: true},
-		{attr: attrEncoding, value: attrUnspecified, want: false},
-		{attr: attrEncoding, value: attrUnset, want: false},
-		{attr: attrEncoding, value: "UTF-16", want: true},
-		{attr: attrCRLF, value: attrUnspecified, want: false},
-		{attr: attrCRLF, value: attrUnset, want: false},
-		{attr: attrCRLF, value: valueSet, want: true},
-		{attr: attrCRLF, value: "input", want: true},
-		{attr: attrEOL, value: attrUnspecified, want: false},
-		{attr: attrEOL, value: valueLF, want: false},
-		{attr: attrEOL, value: valueCRLF, want: true},
-		{attr: attrEOL, value: attrUnset, want: true},
-		{attr: attrEOL, value: valueSet, want: true},
+// settings returns the attribute settings that pairs name: each attribute is
+// followed by its value.
+func settings(pairs ...string) []attrSetting {
+	out := make([]attrSetting, 0, len(pairs)/2)
+
+	for pair := range slices.Chunk(pairs, 2) {
+		out = append(out, attrSetting{attr: pair[0], value: pair[1]})
+	}
+
+	return out
+}
+
+// checkAttrOutput returns the output of "git check-attr -z" for path, with one
+// triple for each of conversionAttrs: the value of a set attribute, and
+// unspecified for the others.
+func checkAttrOutput(path string, set ...attrSetting) []byte {
+	values := make(map[string]string, len(set))
+	for _, s := range set {
+		values[s.attr] = s.value
+	}
+
+	var out strings.Builder
+
+	for _, name := range conversionAttrs() {
+		value, ok := values[name]
+		if !ok {
+			value = attrUnspecified
+		}
+
+		out.WriteString(path + "\x00" + name + "\x00" + value + "\x00")
+	}
+
+	return []byte(out.String())
+}
+
+// configOf returns the seed configuration with the line-ending settings given.
+func configOf(autocrlf bool, eol string) seedConfig {
+	return seedConfig{
+		sparse: false, ignoreCase: false, autocrlf: autocrlf, eol: eol,
+		patchIndex: true, index: "", ignoreStat: false,
 	}
 }
 
-func TestConvertedPaths(t *testing.T) {
+// kindCase is a path with the attribute settings that check-attr prints for it,
+// the configuration that checkout reads them under, and the kind that checkout
+// gives the path.
+type kindCase struct {
+	name string
+	cfg  seedConfig
+	set  []attrSetting
+	want checkoutKind
+}
+
+func kindCases() []kindCase {
+	none, auto := configOf(false, ""), configOf(true, "")
+	crlfCfg, lfCfg := configOf(false, valueCRLF), configOf(false, valueLF)
+
+	return []kindCase{
+		{name: "filter", cfg: none, set: settings(attrFilter, "lfs"), want: kindConverted},
+		{name: "filter unset", cfg: none, set: settings(attrFilter, attrUnset), want: kindBlob},
+		{name: "ident", cfg: auto, set: settings(attrIdent, valueSet), want: kindConverted},
+		{name: "working-tree-encoding", cfg: none, set: settings(attrEncoding, "UTF-16"), want: kindConverted},
+		{name: "crlf attribute", cfg: none, set: settings(attrCRLF, valueSet), want: kindConverted},
+		{name: "crlf=input", cfg: none, set: settings(attrCRLF, "input"), want: kindConverted},
+		{name: "crlf unset under autocrlf", cfg: auto, set: settings(attrCRLF, attrUnset), want: kindBlob},
+		{name: "eol=crlf", cfg: none, set: settings(attrEOL, valueCRLF), want: kindConverted},
+		{name: "eol=crlf under core.eol=lf", cfg: lfCfg, set: settings(attrEOL, valueCRLF), want: kindConverted},
+		{name: "eol=lf", cfg: none, set: settings(attrEOL, valueLF), want: kindBlob},
+		{name: "eol=lf under autocrlf", cfg: auto, set: settings(attrEOL, valueLF), want: kindBlob},
+		{name: "eol unset under autocrlf", cfg: auto, set: settings(attrEOL, attrUnset), want: kindCRLF},
+		{name: "eol native", cfg: none, set: settings(attrEOL, "native"), want: kindBlob},
+		{name: "neutral", cfg: none, set: nil, want: kindBlob},
+		{name: "neutral under autocrlf", cfg: auto, set: nil, want: kindCRLF},
+		{name: "neutral under core.eol=crlf", cfg: crlfCfg, set: nil, want: kindBlob},
+		{name: "text", cfg: none, set: settings(attrText, valueSet), want: kindBlob},
+		{name: "text under autocrlf", cfg: auto, set: settings(attrText, valueSet), want: kindConverted},
+		{name: "text under core.eol=crlf", cfg: crlfCfg, set: settings(attrText, valueSet), want: kindConverted},
+		{name: "text under core.eol=lf", cfg: lfCfg, set: settings(attrText, valueSet), want: kindBlob},
+		{name: "text unset under autocrlf", cfg: auto, set: settings(attrText, attrUnset), want: kindBlob},
+		{name: "text=auto", cfg: none, set: settings(attrText, "auto"), want: kindBlob},
+		{name: "text=auto under autocrlf", cfg: auto, set: settings(attrText, "auto"), want: kindConverted},
+		{name: "text=auto under core.eol=crlf", cfg: crlfCfg, set: settings(attrText, "auto"), want: kindConverted},
+		{
+			name: "text=auto and eol=lf under core.eol=crlf", cfg: crlfCfg,
+			set: settings(attrText, "auto", attrEOL, valueLF), want: kindBlob,
+		},
+		{
+			name: "text=auto and eol=crlf", cfg: none,
+			set: settings(attrText, "auto", attrEOL, valueCRLF), want: kindConverted,
+		},
+		{
+			name: "-crlf and text under autocrlf", cfg: auto,
+			set: settings(attrCRLF, attrUnset, attrText, valueSet), want: kindConverted,
+		},
+	}
+}
+
+func TestKindOf(t *testing.T) {
 	t.Parallel()
 
-	for _, tcase := range attrCases() {
-		t.Run(tcase.attr+"="+tcase.value, func(t *testing.T) {
+	for _, tcase := range kindCases() {
+		t.Run(tcase.name, func(t *testing.T) {
 			t.Parallel()
 
-			got, err := convertedPaths([]byte("p\x00" + tcase.attr + "\x00" + tcase.value + "\x00"))
+			kinds, err := checkoutKinds(checkAttrOutput("p", tcase.set...), tcase.cfg)
 			if err != nil {
 				t.Fatal(err)
 			}
 
-			if got["p"] != tcase.want {
-				t.Errorf("convertedPaths(%s=%s)[p] = %v, want %v", tcase.attr, tcase.value, got["p"], tcase.want)
+			if got := kinds["p"]; got != tcase.want {
+				t.Errorf("kind = %d, want %d", got, tcase.want)
 			}
 		})
 	}
 }
 
-func TestConvertedPathsRecorded(t *testing.T) {
+func TestCheckoutKindsPaths(t *testing.T) {
 	t.Parallel()
 
-	// "git check-attr -z --stdin filter ident working-tree-encoding crlf eol"
-	// (git 2.50.1) with these attributes: "*.txt eol=lf -crlf", "b.txt filter=lfs",
-	// "c.txt ident working-tree-encoding=UTF-16" and "sub/* text=auto eol=crlf".
-	attrs := func(path string, values ...string) string {
-		var out strings.Builder
+	out := slices.Concat(
+		checkAttrOutput("a.txt"),
+		checkAttrOutput(pathRun, settings(attrEOL, valueLF)...),
+		checkAttrOutput("sub/x y", settings(attrEOL, valueCRLF)...),
+	)
 
-		for i, name := range conversionAttrs() {
-			out.WriteString(path + "\x00" + name + "\x00" + values[i] + "\x00")
-		}
-
-		return out.String()
-	}
-	none, unset := attrUnspecified, attrUnset
-	out := attrs("a.txt", none, none, none, unset, valueLF) +
-		attrs("b.txt", "lfs", none, none, unset, valueLF) +
-		attrs("c.txt", none, valueSet, "UTF-16", unset, valueLF) +
-		attrs(pathRun, none, none, none, none, none) +
-		attrs("sub/x y", none, none, none, none, valueCRLF)
-
-	got, err := convertedPaths([]byte(out))
+	kinds, err := checkoutKinds(out, configOf(true, ""))
 	if err != nil {
 		t.Fatal(err)
 	}
 
-	wantConverted := map[string]bool{"a.txt": false, "b.txt": true, "c.txt": true, pathRun: false, "sub/x y": true}
+	want := map[string]checkoutKind{"a.txt": kindCRLF, pathRun: kindBlob, "sub/x y": kindConverted}
 
-	for path, want := range wantConverted {
-		if got[path] != want {
-			t.Errorf("converted[%q] = %v, want %v", path, got[path], want)
+	if len(kinds) != len(want) {
+		t.Errorf("checkoutKinds has %d paths, want %d", len(kinds), len(want))
+	}
+
+	for path, kind := range want {
+		if kinds[path] != kind {
+			t.Errorf("kind of %q = %d, want %d", path, kinds[path], kind)
 		}
 	}
 }
 
-func TestConvertedPathsMalformed(t *testing.T) {
+func TestCheckoutKindsMalformed(t *testing.T) {
 	t.Parallel()
 
-	for _, out := range []string{"p\x00filter\x00", "p\x00filter\x00unspecified\x00ident\x00"} {
-		_, err := convertedPaths([]byte(out))
+	full := checkAttrOutput("p")
+
+	for _, out := range []string{
+		"p\x00filter\x00",
+		"p\x00filter\x00unspecified\x00ident\x00",
+		"p\x00filter\x00unspecified\x00",
+		strings.TrimSuffix(string(full), attrUnspecified+"\x00"),
+	} {
+		_, err := checkoutKinds([]byte(out), configOf(false, ""))
 		if !errors.Is(err, errMalformed) {
-			t.Errorf("convertedPaths(%q) error = %v, want errMalformed", out, err)
+			t.Errorf("checkoutKinds(%q) error = %v, want errMalformed", out, err)
 		}
 	}
 }
 
-func TestLFOutput(t *testing.T) {
+func TestTextCRLF(t *testing.T) {
 	t.Parallel()
 
 	for _, tcase := range []struct {
+		name     string
 		autocrlf bool
 		eol      string
 		want     bool
 	}{
-		{autocrlf: false, eol: "", want: true},
-		{autocrlf: true, eol: "", want: false},
-		{autocrlf: false, eol: valueCRLF, want: false},
-		{autocrlf: false, eol: "CRLF", want: false},
-		{autocrlf: false, eol: "Crlf", want: false},
-		{autocrlf: false, eol: valueLF, want: true},
-		{autocrlf: false, eol: "native", want: true},
-		{autocrlf: false, eol: "garbage", want: true},
-		{autocrlf: true, eol: valueLF, want: false},
+		{name: "neither", autocrlf: false, eol: "", want: false},
+		{name: "autocrlf", autocrlf: true, eol: "", want: true},
+		{name: "eol=crlf", autocrlf: false, eol: valueCRLF, want: true},
+		{name: "eol=CRLF", autocrlf: false, eol: "CRLF", want: true},
+		{name: "eol=Crlf", autocrlf: false, eol: "Crlf", want: true},
+		{name: "eol=lf", autocrlf: false, eol: valueLF, want: false},
+		{name: "eol=LF", autocrlf: false, eol: "LF", want: false},
+		{name: "eol=native", autocrlf: false, eol: "native", want: false},
+		{name: "eol=garbage", autocrlf: false, eol: "garbage", want: false},
 	} {
-		t.Run(fmt.Sprintf("autocrlf=%v eol=%q", tcase.autocrlf, tcase.eol), func(t *testing.T) {
+		t.Run(tcase.name, func(t *testing.T) {
 			t.Parallel()
 
-			if got := lfOutput(tcase.autocrlf, tcase.eol); got != tcase.want {
-				t.Errorf("lfOutput = %v, want %v", got, tcase.want)
+			if got := configOf(tcase.autocrlf, tcase.eol).textCRLF(); got != tcase.want {
+				t.Errorf("textCRLF = %v, want %v", got, tcase.want)
 			}
 		})
 	}

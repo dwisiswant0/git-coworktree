@@ -12,8 +12,8 @@ import (
 	"testing"
 )
 
-// These tests run the binary on Windows, where every subcommand is "git worktree"
-// itself. The other tests of this package need a Unix shell or Unix system calls.
+// These tests run the binary on Windows. Add/include use the CoW path when the
+// volume supports block cloning; other subcommands still call git worktree.
 
 // TestMain builds git-coworktree once. Prepended to PATH, the binary makes
 // "git coworktree" run the code under test, and git sets GIT_EXEC_PATH for it as
@@ -178,14 +178,18 @@ func TestAdd(t *testing.T) {
 	}
 }
 
-func TestIncludeUnsupported(t *testing.T) {
+func TestIncludeRequiresWorktreeInclude(t *testing.T) {
 	t.Parallel()
 
 	repo := newRepo(t)
 
 	got := gitIn(t, repo, "coworktree", "include")
-	if got.code != 1 || got.stdout != "" ||
-		strings.TrimSpace(got.stderr) != "git-coworktree: include is not supported on Windows" {
-		t.Errorf("git coworktree include: %+v", got)
+	// Without .worktreeinclude, include should fail with a usage/path error,
+	// not the old hard-coded "not supported on Windows" message.
+	if got.code == 0 {
+		t.Fatalf("git coworktree include: expected failure, got %+v", got)
+	}
+	if strings.Contains(got.stderr, "not supported on Windows") {
+		t.Errorf("include still reports Windows-unsupported: %+v", got)
 	}
 }

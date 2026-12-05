@@ -8,7 +8,7 @@
 |---|---|---|
 | macOS | Nothing, if `TMPDIR` is on APFS | File and directory clones |
 | Linux | Loop mounts, set up below | File clones on XFS and btrfs, "unsupported" on ext4 and tmpfs |
-| Windows | Nothing | "Unsupported" for every clone |
+| Windows | ReFS / Dev Drive for clones; NTFS (or similar) for "unsupported" | File clones on ReFS / Dev Drive; "unsupported" elsewhere |
 
 Run them with:
 
@@ -19,6 +19,26 @@ go test -race ./internal/reflink
 ### macOS: APFS
 
 The default `TMPDIR` is on APFS. The tests skip, naming the filesystem, when `TMPDIR` isn't.
+
+### Windows: ReFS / Dev Drive and NTFS
+
+Block cloning needs ReFS or a Dev Drive volume, and the source and destination must be on the same volume. GitHub-hosted Windows runners are NTFS, so CI only exercises the "unsupported" path there.
+
+Point the same variables as on Linux at directories on the right volumes:
+
+| Variable | Directories on | Checks |
+|---|---|---|
+| `COWORKTREE_TEST_REFLINK_DIRS` | ReFS or Dev Drive | The clone has the same content, and mutating the source leaves the clone unchanged. A large clone should not consume a full private copy of the bytes. |
+| `COWORKTREE_TEST_NOREFLINK_DIRS` | NTFS (or another volume without block cloning) | The clone fails with an "unsupported" error and leaves no file behind. |
+
+```powershell
+# Example on a machine with a Dev Drive or ReFS volume at R: and NTFS at E:
+$env:COWORKTREE_TEST_REFLINK_DIRS = 'R:\cowork-reflink-tests'
+$env:COWORKTREE_TEST_NOREFLINK_DIRS = 'E:\coworktree-verify\ntfs-reflink-tests'
+go test -race ./internal/reflink
+```
+
+`RenameNoReplace` and `Supported` do not need those variables.
 
 ### Linux: loop mounts
 

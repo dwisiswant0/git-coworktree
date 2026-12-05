@@ -270,7 +270,7 @@ func entriesPure(handle *os.File, entries []os.DirEntry, dir string, plan dirPla
 			subdirs = append(subdirs, full)
 		case entry.Type().IsRegular():
 			file, ok := plan.byPath[full]
-			if !ok || !statMatches(handleFD, entry.Name(), file.size, file.perm()&^umask) {
+			if !ok || !statMatches(handleFD, entry.Name(), file.checkSize(), file.perm()&^umask) {
 				return nil, false
 			}
 		default:

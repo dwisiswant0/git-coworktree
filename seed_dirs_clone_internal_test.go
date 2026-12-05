@@ -170,21 +170,45 @@ type changeCase struct {
 	// unrecorded are the files whose clones carry the change. Their index
 	// entries must keep no stat, so that git's reset writes them.
 	unrecorded []string
+	// refreshRemoves are the unrecorded files that removeMismatchedClones
+	// deletes before git's refresh, because the refresh would miss their
+	// metadata or keep a wrong size. They are then absent from the cloned
+	// list. A file the source lost is already absent, so that pass leaves
+	// the cloned list alone.
+	refreshRemoves []string
 	// inTops is how many files came with a directory clone.
 	inTops int
 }
 
 func changeCases() []changeCase {
 	return []changeCase{
-		{name: "a file's mode", unrecorded: []string{"pure/a.txt"}, inTops: 5, edit: func(fix *seedFixture) {
-			chmod(fix.t, filepath.Join(fix.repo, "pure/a.txt"), 0o600)
-		}},
-		{name: "a file's size", unrecorded: []string{"pure/sub/b.txt"}, inTops: 5, edit: func(fix *seedFixture) {
-			writeFile(fix.t, filepath.Join(fix.repo, "pure/sub/b.txt"), "longer than the blob\n")
-		}},
-		{name: "a file's extended attributes", unrecorded: []string{"pure/a.txt"}, inTops: 5, edit: func(fix *seedFixture) {
-			setxattr(fix.t, filepath.Join(fix.repo, "pure/a.txt"), "com.example.extra")
-		}},
+		{
+			name:           "a file's mode",
+			unrecorded:     []string{"pure/a.txt"},
+			refreshRemoves: []string{"pure/a.txt"},
+			inTops:         5,
+			edit: func(fix *seedFixture) {
+				chmod(fix.t, filepath.Join(fix.repo, "pure/a.txt"), 0o600)
+			},
+		},
+		{
+			name:           "a file's size",
+			unrecorded:     []string{"pure/sub/b.txt"},
+			refreshRemoves: []string{"pure/sub/b.txt"},
+			inTops:         5,
+			edit: func(fix *seedFixture) {
+				writeFile(fix.t, filepath.Join(fix.repo, "pure/sub/b.txt"), "longer than the blob\n")
+			},
+		},
+		{
+			name:           "a file's extended attributes",
+			unrecorded:     []string{"pure/a.txt"},
+			refreshRemoves: []string{"pure/a.txt"},
+			inTops:         5,
+			edit: func(fix *seedFixture) {
+				setxattr(fix.t, filepath.Join(fix.repo, "pure/a.txt"), "com.example.extra")
+			},
+		},
 		{name: "a file that the source lost", unrecorded: []string{"pure/a.txt"}, inTops: 5, edit: func(fix *seedFixture) {
 			err := os.Remove(filepath.Join(fix.repo, "pure/a.txt"))
 			if err != nil {
@@ -302,8 +326,10 @@ func TestSeedSurvivesADirectorySwappedForASymlink(t *testing.T) {
 // TestSeedChecksWhatTheSourceChangedBeforeTheClone covers changes that the
 // directory times can't show: the clone copies them, so the checks on the clone
 // must catch them, whether the patch of the index or git's refresh records the
-// clones. A file whose clone differs is left to git. A directory whose source
-// changed makes the whole top go to the per-file pass.
+// clones. A file whose clone differs is left to git. When git's refresh records
+// the clones, that file is removed first if it is still present, because the
+// refresh would miss its metadata, so it is not among the clones returned. A
+// directory whose source changed makes the whole top go to the per-file pass.
 func TestSeedChecksWhatTheSourceChangedBeforeTheClone(t *testing.T) {
 	t.Parallel()
 
@@ -323,8 +349,15 @@ func TestSeedChecksWhatTheSourceChangedBeforeTheClone(t *testing.T) {
 					t.Fatal(err)
 				}
 
-				if !slices.Equal(cloned, dirsFiles()) {
-					t.Errorf("cloned = %q, want %q", cloned, dirsFiles())
+				wantCloned := dirsFiles()
+				if record.name == "refreshed" && len(tcase.refreshRemoves) > 0 {
+					wantCloned = slices.DeleteFunc(slices.Clone(dirsFiles()), func(rel string) bool {
+						return slices.Contains(tcase.refreshRemoves, rel)
+					})
+				}
+
+				if !slices.Equal(cloned, wantCloned) {
+					t.Errorf("cloned = %q, want %q", cloned, wantCloned)
 				}
 
 				if seed.inTops != tcase.inTops {

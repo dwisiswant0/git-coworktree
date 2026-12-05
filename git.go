@@ -1,5 +1,3 @@
-//go:build !windows
-
 package main
 
 import (
@@ -14,7 +12,6 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
-	"syscall"
 	"time"
 )
 
@@ -130,7 +127,7 @@ func (g git) command(ctx context.Context, args []string) *exec.Cmd {
 	cmd := exec.CommandContext(ctx, g.bin, args...)
 	cmd.Dir = g.dir
 	cmd.Env = g.env
-	cmd.Cancel = func() error { return cmd.Process.Signal(cancelSignal(ctx)) }
+	cmd.Cancel = func() error { return cancelProcess(cmd.Process, ctx) }
 	cmd.WaitDelay = cancelGrace
 
 	return cmd
@@ -183,16 +180,6 @@ func (g git) run(ctx context.Context, args ...string) error {
 	}
 
 	return fmt.Errorf("git %s: %w", strings.Join(args, " "), err)
-}
-
-// exitStatus returns the status a shell would report for the child: its exit
-// code, or 128 plus the signal number when a signal killed it.
-func exitStatus(exit *exec.ExitError) int {
-	if status, ok := exit.Sys().(syscall.WaitStatus); ok && status.Signaled() {
-		return shellSignalBase + int(status.Signal())
-	}
-
-	return exit.ExitCode()
 }
 
 // splitNUL yields the records of NUL-terminated output, as printed by git's -z

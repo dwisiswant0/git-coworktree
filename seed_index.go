@@ -1,5 +1,3 @@
-//go:build !windows
-
 package main
 
 import (
@@ -59,37 +57,47 @@ func patchTarget(ctx context.Context, dst git) string {
 	return strings.TrimSpace(string(index))
 }
 
-// record makes the new worktree's index describe the clones, whose paths cloned
-// holds, so that "reset --hard" leaves them alone. The first choice is to patch
+// record makes the new worktree's index describe the clones, the files of
+// clones, so that "reset --hard" leaves them alone. The first choice is to patch
 // the index that read-tree wrote (patchIndex). If that doesn't apply, git's
-// refresh records them, after removeMismatchedClones has removed every file of
-// files that the refresh would wrongly take for checkout's, where clones copy
-// metadata that the refresh doesn't look at (clonesCopyMetadata). If the patch
-// wrote the index and a check failed, the index is read from the tree first,
-// because the file can't be trusted. Neither fallback prints anything: the
-// refresh child is what shows it.
-func (s *seeder) record(ctx context.Context, oid string, cfg seedConfig, files []seedFile, cloned []string) error {
-	if cfg.index != "" {
-		s.outcome = s.patchIndex(ctx, oid, cfg, cloned)
+// refresh records them, after removeMismatchedClones has removed what the
+// refresh would wrongly take for checkout's: every CRLF-form clone, which the
+// refresh takes for the blob if it is an LF file, and every clone whose metadata
+// the refresh doesn't look at (clonesCopyMetadata). If the patch wrote the index
+// and a check failed, the index is read from the tree first, because the file
+// can't be trusted. It returns the paths of the clones that it removed. Neither
+// fallback prints anything: the refresh child is what shows it.
+func (s *seeder) record(
+	ctx context.Context, oid string, cfg seedConfig, files, clones []seedFile,
+) ([]string, error) {
+	var gone []string
 
-		if s.outcome == nil {
-			return nil
+	if cfg.index != "" {
+		var err error
+
+		gone, err = s.patchIndex(ctx, oid, cfg, clones)
+		s.outcome = err
+
+		if err == nil {
+			return gone, nil
 		}
 
 		if ctx.Err() != nil {
-			return fmt.Errorf("seeding canceled: %w", context.Cause(ctx))
+			return gone, fmt.Errorf("seeding canceled: %w", context.Cause(ctx))
 		}
 
-		err := s.resetIndexAfter(ctx, oid, s.outcome)
+		err = s.resetIndexAfter(ctx, oid, s.outcome)
 		if err != nil {
-			return err
+			return gone, err
 		}
 	}
 
-	if clonesCopyMetadata {
-		err := s.removeMismatchedClones(ctx, files)
+	if clonesCopyMetadata || anyCRLFForm(files) {
+		removed, err := s.removeMismatchedClones(ctx, files)
+
+		gone = append(gone, removed...)
 		if err != nil {
-			return err
+			return gone, err
 		}
 	}
 
@@ -108,7 +116,7 @@ func (s *seeder) record(ctx context.Context, oid string, cfg seedConfig, files [
 	// (update-index.c:741-746, 944-962).
 	_, err := s.dst.query(ctx, "update-index", "-q", "--really-refresh")
 
-	return err
+	return gone, err
 }
 
 // resetIndexAfter reads the commit oid into the index again if the patch failed
@@ -129,94 +137,126 @@ func (s *seeder) resetIndexAfter(ctx context.Context, oid string, outcome error)
 // wrote for the commit oid, and writes the stat of the verified ones into it, and
 // the assume-valid mark if cfg.ignoreStat says that checkout would set it. It
 // takes index.lock before it reads the index, as git does, so that nothing else
-// can write the index between the read and the rename. It returns nil if the
-// index is patched and passed its checks, or if no clone verified and so nothing
-// changed. An error that wraps errPatchSkipped says that the index is as
-// read-tree left it. A *checkError says that the written index failed a check.
-func (s *seeder) patchIndex(ctx context.Context, oid string, cfg seedConfig, cloned []string) error {
+// can write the index between the read and the rename. It returns the paths of
+// the clones that it removed (see removals). The error is nil if the index is
+// patched and passed its checks, or if no clone verified and so nothing changed.
+// An error that wraps errPatchSkipped says that the index is as read-tree left
+// it. A *checkError says that the written index failed a check.
+func (s *seeder) patchIndex(ctx context.Context, oid string, cfg seedConfig, clones []seedFile) ([]string, error) {
 	target := cfg.index
 
 	format, ok := objectFormatOf(oid)
 	if !ok {
-		return skipped(fmt.Errorf("%w: object ID of %d characters", errUnknownFormat, len(oid)))
+		return nil, skipped(fmt.Errorf("%w: object ID of %d characters", errUnknownFormat, len(oid)))
 	}
 
 	// A lock that exists is another process's, and is left alone.
 	lock, err := lockIndex(target)
 	if err != nil {
-		return skipped(err)
+		return nil, skipped(err)
 	}
 
 	defer lock.release()
 
 	data, err := os.ReadFile(target) //nolint:gosec // The index of the worktree that this run made, from git.
 	if err != nil {
-		return skipped(err)
+		return nil, skipped(err)
 	}
 
 	parsed, err := parseIndex(data, format.hashLen)
 	if err != nil {
-		return skipped(err)
+		return nil, skipped(err)
 	}
 
-	targets, entries := parsed.targets(cloned, s.umask)
+	targets, entries := parsed.targets(clones, s.umask)
 
 	dirs, err := newOpener(s.dst.dir)
 	if err != nil {
-		return skipped(err)
+		return nil, skipped(err)
 	}
 
 	results := verifyClones(ctx, dirs, format, targets, s.hashers)
 
 	dirs.close()
 
+	gone, checkErr := removals(targets, results)
 	set := parsed.patch(entries, results, cfg.ignoreStat)
 
 	if ctx.Err() != nil {
-		return fmt.Errorf("seeding canceled: %w", context.Cause(ctx))
+		return gone, fmt.Errorf("seeding canceled: %w", context.Cause(ctx))
+	}
+
+	if checkErr != nil {
+		return gone, checkErr
 	}
 
 	if len(set.entry) == 0 {
-		return nil
+		return gone, nil
 	}
 
 	parsed.seal()
 
-	return s.writeIndex(ctx, target, lock, parsed, &set)
+	return gone, s.writeIndex(ctx, target, lock, parsed, &set)
 }
 
-// targets returns the files of cloned that the index has as plain regular files,
-// in the index's order, and the number of each one's entry. Each gets the
-// permission bits that checkout creates its file with under umask.
-func (ix *index) targets(cloned []string, umask os.FileMode) ([]verifyTarget, []int) {
-	want := make(map[string]struct{}, len(cloned))
-	for _, rel := range cloned {
-		want[rel] = struct{}{}
+// removals returns the paths of the targets whose CRLF-form file the verification
+// removed or found absent, and the errors of the removals that failed. A CRLF-form
+// file that stays would be kept by git's refresh, so the error must stop seeding.
+func removals(targets []verifyTarget, results []verified) ([]string, error) {
+	var (
+		gone []string
+		errs []error
+	)
+
+	for i, res := range results {
+		if res.gone {
+			gone = append(gone, targets[i].path)
+		}
+
+		if res.err != nil {
+			errs = append(errs, res.err)
+		}
 	}
 
-	targets := make([]verifyTarget, 0, len(cloned))
-	entries := make([]int, 0, len(cloned))
+	return gone, errors.Join(errs...)
+}
+
+// targets returns a verification target for each of the clones, in their order,
+// and for each the number of its index entry, or -1 where the index has no
+// entry that is a plain regular file. A clone is verified even without an entry,
+// because a CRLF-form clone that fails must still be removed. Each target gets
+// the permission bits that checkout creates its file with under umask.
+func (ix *index) targets(clones []seedFile, umask os.FileMode) ([]verifyTarget, []int) {
+	slotOf := make(map[string]int, len(clones))
+	targets := make([]verifyTarget, 0, len(clones))
+	entries := make([]int, len(clones))
+
+	for slot, file := range clones {
+		slotOf[file.path] = slot
+		entries[slot] = -1
+
+		targets = append(targets, verifyTarget{
+			path: file.path, oid: file.oid, perm: file.perm() &^ umask, size: file.size, crlfForm: file.crlfForm,
+		})
+	}
 
 	for i, e := range ix.entries {
-		if _, ok := want[string(e.name)]; ok && e.patchable() {
-			// Checkout decides by the owner's exec bit.
-			perm := checkoutPerm(e.mode&0o100 != 0) &^ umask
-			targets = append(targets, verifyTarget{path: string(e.name), oid: e.oid, perm: perm})
-			entries = append(entries, i)
+		if slot, ok := slotOf[string(e.name)]; ok && e.patchable() {
+			entries[slot] = i
 		}
 	}
 
 	return targets, entries
 }
 
-// patch writes the stat of every verified result into the entry that entries
-// names for it, and the assume-valid bit too if assumeValid, as git's checkout
-// sets it under core.ignoreStat. It returns what it meant to write.
+// patch writes the stat of every verified result that has an entry into that
+// entry, and the assume-valid bit too if assumeValid, as git's checkout sets it
+// under core.ignoreStat. It returns what it meant to write.
 func (ix *index) patch(entries []int, results []verified, assumeValid bool) patchSet {
 	set := patchSet{entry: nil, stat: nil, assumeValid: assumeValid, before: ix.states()}
 
 	for slot, res := range results {
-		if !res.ok {
+		if !res.ok || entries[slot] < 0 {
 			continue
 		}
 

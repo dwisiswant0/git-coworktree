@@ -1,5 +1,3 @@
-//go:build !windows
-
 package main
 
 import (
@@ -7,7 +5,6 @@ import (
 	"context"
 	"crypto/sha256"
 	"errors"
-	"fmt"
 	"hash"
 	"io"
 	"maps"
@@ -19,7 +16,6 @@ import (
 	"sync"
 
 	"github.com/pjbgf/sha1cd" //nolint:depguard // the module's SHA-1: git's own SHA1DC detects collision attacks, and crypto/sha1 doesn't.
-	"golang.org/x/sys/unix"   //nolint:depguard // x/sys is a declared dependency; it opens and reads files relative to a directory.
 )
 
 // Verifying hashes each clone as the blob that the new worktree's index says it
@@ -95,12 +91,17 @@ func digest(hasher hash.Hash, dst []byte) ([]byte, bool) {
 	return hasher.Sum(dst), true
 }
 
-// verifyTarget is a file to verify, the object ID of the blob that it must be,
-// and the permission bits that git's checkout would give it.
+// verifyTarget is a file to verify: the object ID of the blob that it must be,
+// the permission bits that git's checkout would give it, and the blob's size.
 type verifyTarget struct {
 	path string // slash-separated, below the root that the opener opens
 	oid  []byte
 	perm os.FileMode
+	size int64
+	// crlfForm is set for a file that must hold the CRLF form of the blob (see
+	// crlfFormOK). A file that fails is removed, because git's refresh keeps an LF
+	// file that it can't tell from the blob.
+	crlfForm bool
 }
 
 // verified is the outcome for one target.
@@ -108,6 +109,10 @@ type verified struct {
 	// stat is what the file's stat was, and is valid only if ok.
 	stat statData
 	ok   bool
+	// gone is set for a CRLF-form file that failed and is no longer there.
+	gone bool
+	// err is set when a CRLF-form file that failed could not be removed.
+	err error
 }
 
 // verifyWorkers returns the number of hashing workers for this machine.
@@ -192,16 +197,19 @@ type verifier struct {
 	buf    []byte
 	header []byte
 	sum    []byte
+	out    []byte
 }
 
 func newVerifier(format objectFormat) *verifier {
 	return &verifier{
 		format: format, hash: format.newHash(), buf: make([]byte, hashBufferSize),
 		header: make([]byte, 0, len("blob ")+20+1), sum: make([]byte, 0, format.hashLen),
+		out: make([]byte, 0, hashBufferSize),
 	}
 }
 
-// verifyDir verifies the files of one job, with one open directory.
+// verifyDir verifies the files of one job, with one open directory. A CRLF-form
+// file that fails is removed, and an error where it can't be.
 func (v *verifier) verifyDir(
 	ctx context.Context, dirs dirOpener, job verifyJob, targets []verifyTarget, results []verified,
 ) {
@@ -211,8 +219,15 @@ func (v *verifier) verifyDir(
 
 	dir, err := dirs.openDir(job.dir)
 	if err != nil {
-		// The directory changed since the clone, or is no directory any more: git
-		// writes its files.
+		// The directory changed since the clone, or is no directory any more. Git
+		// writes the files that aren't there, but a CRLF-form file below it that
+		// is still there would have to be removed through it.
+		for _, i := range job.files {
+			if targets[i].crlfForm {
+				results[i] = unsettled(err)
+			}
+		}
+
 		return
 	}
 
@@ -223,64 +238,52 @@ func (v *verifier) verifyDir(
 			return
 		}
 
-		results[i].stat, results[i].ok = v.verifyFile(ctx, int(dir.Fd()), targets[i])
+		results[i].stat, results[i].ok = v.verifyFile(ctx, dir, targets[i])
+
+		if targets[i].crlfForm && !results[i].ok {
+			err := removeEntry(dir, path.Base(targets[i].path))
+			results[i].gone = err == nil
+			results[i].err = err
+		}
 	}
 }
 
-// verifyFile verifies the file of target in the directory dirFD. It opens the
-// file without following a symlink, takes its size from the open file, hashes
-// the blob header and exactly that many bytes, and asks for the stat again: the
-// file counts only if the hash is the object ID and nothing about the file
-// changed meanwhile. The second stat is the one the index gets, so what git
-// later compares is what this program last saw.
-//
-// The file must also have the mode, flags and extended attributes that git's
-// checkout gives it. A clone copies them from its source, and neither git's
-// refresh nor "reset --hard" looks at more of them than the exec bit. The size
-// needs no check: the blob header holds it.
-func (v *verifier) verifyFile(ctx context.Context, dirFD int, target verifyTarget) (statData, bool) {
-	// O_NONBLOCK keeps open(2) from waiting on a FIFO that replaced the file.
-	const flags = unix.O_RDONLY | unix.O_NOFOLLOW | unix.O_CLOEXEC | unix.O_NONBLOCK
+// unsettled is the outcome of a CRLF-form file whose directory can't be opened.
+// A file that is absent is gone, and any other error leaves the file in place.
+func unsettled(err error) verified {
+	var res verified
 
-	var none statData
+	if errors.Is(err, os.ErrNotExist) {
+		res.gone = true
 
-	fileFD, err := unix.Openat(dirFD, path.Base(target.path), flags, 0)
-	if err != nil {
-		return none, false
+		return res
 	}
 
-	defer func() { _ = unix.Close(fileFD) }()
+	res.err = err
 
-	var first, second unix.Stat_t
-
-	err = unix.Fstat(fileFD, &first)
-	if err != nil || !hasCheckoutMode(&first, target.perm) || !xattrsCloneSafe(fileFD) {
-		return none, false
-	}
-
-	if !v.hashesTo(ctx, fileFD, first.Size, target.oid) {
-		return none, false
-	}
-
-	err = unix.Fstat(fileFD, &second)
-	if err != nil || !sameFile(&first, &second) {
-		return none, false
-	}
-
-	return statDataOf(&second), true
+	return res
 }
 
-// hashesTo reports whether the next size bytes of fileFD, with the header of a
-// blob that long, hash to want. It reads them in buffers, never the file whole,
-// and fails if the file has fewer bytes.
-func (v *verifier) hashesTo(ctx context.Context, fileFD int, size int64, want []byte) bool {
+// errNotCRLFForm stops the hash of a file that isn't the CRLF form of its blob.
+var errNotCRLFForm = errors.New("not the CRLF form of the blob")
+
+// crlfFormOK reports whether src holds the CRLF form of the blob of size bytes
+// whose object ID is want: the blob with a CR before each LF, as checkout writes
+// a text blob under core.autocrlf=true. The CR of each CRLF pair is removed while
+// hashing, and what is left must be the blob. A file with no CRLF pair is refused,
+// so a clone that is no larger than its blob never passes.
+func (v *verifier) crlfFormOK(src io.Reader, size int64, want []byte) bool {
 	v.hash.Reset()
 
 	v.header = append(strconv.AppendInt(append(v.header[:0], "blob "...), size, decimal), 0)
 	_, _ = v.hash.Write(v.header)
 
-	copied, err := io.CopyBuffer(v.hash, io.LimitReader(fdReader{ctx: ctx, fd: fileFD}, size), v.buf)
-	if err != nil || copied != size {
+	check := crlfCheck{hash: v.hash, out: v.out[:0], size: size, pending: false, pairs: 0, written: 0}
+
+	_, err := io.CopyBuffer(&check, src, v.buf)
+	v.out = check.out[:0]
+
+	if err != nil || check.pending || check.pairs == 0 || check.written != size {
 		return false
 	}
 
@@ -289,38 +292,54 @@ func (v *verifier) hashesTo(ctx context.Context, fileFD int, size int64, want []
 	return ok && bytes.Equal(sum, want)
 }
 
-// sameFile reports whether two stats of one open file agree on what git's racy
-// check depends on. A write or a truncation between them changes at least one.
-// The inode and device can't differ: both stats come from one descriptor.
-func sameFile(a, b *unix.Stat_t) bool {
-	return a.Size == b.Size && a.Mtim == b.Mtim && a.Ctim == b.Ctim
+// crlfCheck is the writer that crlfFormOK copies a file into. It hashes the file
+// without the CR of each CRLF pair, and refuses what the CRLF form of a text blob
+// can't contain: a CR that isn't followed by an LF, an LF that isn't preceded by a
+// CR, a NUL, a DEL, and a control character other than tab. Git counts NUL, DEL
+// and most controls as nonprintable, and a blob with enough of them is binary,
+// which checkout writes as it is. Refusing them all leaves such files to git. It
+// also refuses as soon as the bytes without CRs outgrow the blob, so that a file
+// of the wrong size isn't read to its end.
+type crlfCheck struct {
+	hash    hash.Hash
+	out     []byte
+	size    int64 // the blob's size, which the bytes without their CRs must total
+	pending bool  // the last byte was a CR, whose LF is the next byte
+	pairs   int   // the CRLF pairs seen
+	written int64 // the bytes hashed
 }
 
-// fdReader reads from a file descriptor, and stops with the context's error once
-// the context ends, so that a canceled run doesn't hash a big file to the end.
-type fdReader struct {
-	ctx context.Context //nolint:containedctx // A reader that is used for one call and then dropped.
-	fd  int
-}
+func (c *crlfCheck) Write(data []byte) (int, error) {
+	out := c.out[:0]
 
-func (r fdReader) Read(buf []byte) (int, error) {
-	for {
-		err := r.ctx.Err()
-		if err != nil {
-			return 0, fmt.Errorf("read canceled: %w", err)
-		}
-
-		got, err := unix.Read(r.fd, buf)
-
+	for _, octet := range data {
 		switch {
-		case errors.Is(err, unix.EINTR):
+		case c.pending:
+			if octet != '\n' {
+				return 0, errNotCRLFForm
+			}
+
+			c.pending = false
+			c.pairs++
+		case octet == '\r':
+			c.pending = true
+
 			continue
-		case err != nil:
-			return 0, fmt.Errorf("read: %w", err)
-		case got == 0 && len(buf) > 0:
-			return 0, io.EOF
+		case octet == '\n', octet != '\t' && (octet < ' ' || octet == 0x7f):
+			return 0, errNotCRLFForm
 		}
 
-		return got, nil
+		out = append(out, octet)
 	}
+
+	c.out = out
+	c.written += int64(len(out))
+
+	if c.written > c.size {
+		return 0, errNotCRLFForm
+	}
+
+	_, _ = c.hash.Write(out)
+
+	return len(data), nil
 }
